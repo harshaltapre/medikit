@@ -49,31 +49,33 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EventBusy
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Medication
 import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -92,7 +94,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,12 +116,14 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.google.firebase.Timestamp
-import com.smartmed.dispenser.model.Compartment
-import com.smartmed.dispenser.model.MedicineSchedule
+import com.smartmed.dispenser.model.MedicineAlarm
+import com.smartmed.dispenser.model.MedicineSlotGroup
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -140,20 +143,21 @@ private val SoftCard = Color(0xFFF4F6F8)
 private val InkDark = Color(0xFF182221)
 private val InkMuted = Color(0xFF7D8A8E)
 private val PhoneGreen = Color(0xFF6FD285)
-
-private val SwatchPalette = listOf(
-    0xFF6EE7E7L,
-    0xFFE06C75L,
-    0xFFEBB864L,
-    0xFF9BE2B6L,
-    0xFFA9B8F5L,
-    0xFF8CC5F8L
-)
+private val StatusGreen = Color(0xFF15803D)
+private val StatusGreenBg = Color(0xFFDCFCE7)
+private val StatusRed = Color(0xFFDC2626)
+private val StatusRedBg = Color(0xFFFEE2E2)
 
 private enum class AppPage {
     Home,
-    AddMedicine,
+    AddAlarm,
     Settings
+}
+
+private fun medAccentColor(medicineId: Int): Color = when (medicineId) {
+    1 -> WarmGold
+    2 -> Color(0xFFF2C5C5)
+    else -> Color(0xFFA9B8F5)
 }
 
 @Composable
@@ -221,19 +225,17 @@ fun DispenserAppRoot(
                     AppPage.Home -> HomeDashboardScreen(
                         state = state,
                         onNavigate = { activePage = it },
-                        onMarkTaken = { compId, qty -> viewModel.markDoseTakenManually(compId, qty) },
-                        onRefillContainer = { compId -> viewModel.refillContainerToFull(compId) },
-                        onToggleSchedule = viewModel::toggleSchedule,
-                        onDeleteSchedule = viewModel::deleteSchedule
+                        onDropMedicine = { medId, qty -> viewModel.dropMedicineNow(medId, qty) },
+                        onSaveMedicine = viewModel::saveMedicine,
+                        onToggleAlarm = viewModel::toggleAlarm,
+                        onDeleteAlarm = viewModel::deleteAlarm
                     )
 
-                    AppPage.AddMedicine -> AddCapsulesScreen(
-                        compartments = state.compartments.take(3),
+                    AppPage.AddAlarm -> AddAlarmScreen(
+                        medicines = state.medicines,
                         onBack = { activePage = AppPage.Home },
-                        onSave = { compId, name, dosage, form, colorHex, time, tabs, days, notify ->
-                            viewModel.saveMedicineAndSchedule(
-                                compId, name, dosage, form, colorHex, time, tabs, days, notify
-                            )
+                        onSaveAlarm = { medId, times, qty, skipDates, enabled ->
+                            viewModel.saveAlarm(medId, times, qty, skipDates, enabled)
                             activePage = AppPage.Home
                         }
                     )
@@ -241,12 +243,11 @@ fun DispenserAppRoot(
                     AppPage.Settings -> SettingsHardwareScreen(
                         state = state,
                         onSignOut = onFullSignOut,
-                        onCopyApiKey = { viewModel.showStatusMessage("Permanent API key copied") },
-                        onUpdatePreferences = { low, buz, sync ->
-                            viewModel.setPreference(lowStockAlerts = low, buzzer = buz, autoSync = sync)
-                        },
-                        onRefillContainer = { compId -> viewModel.refillContainerToFull(compId) },
-                        onUpdateCompartment = viewModel::updateCompartment
+                        onCopyApiKey = { viewModel.showStatusMessage("Permanent API key copied for ESP8266") },
+                        onRegenerateApiKey = viewModel::regenerateApiKey,
+                        onSaveMedicine = viewModel::saveMedicine,
+                        onUpdateDeviceId = viewModel::updateDeviceId,
+                        onSyncRtcClock = viewModel::syncRtcClockNow
                     )
                 }
             }
@@ -275,7 +276,30 @@ private fun WelcomeAuthScreen(
             .padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MutedTeal
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(WarmGold)
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = "MediKit",
+                    color = WarmGold,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
         Text(
             text = "Your Personal",
             color = Color.White,
@@ -582,16 +606,16 @@ private fun EmailAuthDialog(
 }
 
 // -----------------------------------------------------------------------------
-// Screen 2: Home Dashboard (Matches Left Screen of Provided Reference Design)
+// Screen 2: Home Dashboard (Preserves Exact MediKit Layout + 12-Slot Analytics)
 // -----------------------------------------------------------------------------
 @Composable
 private fun HomeDashboardScreen(
     state: DispenserUiState,
     onNavigate: (AppPage) -> Unit,
-    onMarkTaken: (Int, Int) -> Unit,
-    onRefillContainer: (Int) -> Unit,
-    onToggleSchedule: (String, Boolean) -> Unit,
-    onDeleteSchedule: (String) -> Unit
+    onDropMedicine: (Int, Int) -> Unit,
+    onSaveMedicine: (Int, String, String, Int) -> Unit,
+    onToggleAlarm: (String, Boolean) -> Unit,
+    onDeleteAlarm: (String) -> Unit
 ) {
     val firstName = remember(state.userName) {
         state.userName.trim().substringBefore(" ").ifBlank { "Friend" }
@@ -609,29 +633,28 @@ private fun HomeDashboardScreen(
     var monthIndex by remember { mutableIntStateOf(0) }
     val dateItems = remember { buildWeekDates() }
     var selectedDateIndex by remember { mutableIntStateOf(1) }
-    var scheduleOffset by remember { mutableIntStateOf(0) }
+    var alarmOffset by remember { mutableIntStateOf(0) }
+    var editingMedicine by remember { mutableStateOf<MedicineSlotGroup?>(null) }
 
-    val enabledSchedules = remember(state.schedules) {
-        val active = state.schedules.filter { it.enabled }
-        if (active.isNotEmpty()) active else state.schedules
+    val selectedYmd = dateItems.getOrNull(selectedDateIndex)?.third ?: ""
+    val activeAlarmsForDay = remember(state.alarms, selectedYmd) {
+        val enabled = state.alarms.filter { it.enabled && selectedYmd !in it.skipDates }
+        if (enabled.isNotEmpty()) enabled else state.alarms
     }
-    val orderedSchedules = remember(enabledSchedules, scheduleOffset) {
-        if (enabledSchedules.isEmpty()) emptyList()
+    val orderedAlarms = remember(activeAlarmsForDay, alarmOffset) {
+        if (activeAlarmsForDay.isEmpty()) emptyList()
         else {
-            val shift = scheduleOffset % enabledSchedules.size
-            enabledSchedules.drop(shift) + enabledSchedules.take(shift)
+            val shift = alarmOffset % activeAlarmsForDay.size
+            activeAlarmsForDay.drop(shift) + activeAlarmsForDay.take(shift)
         }
     }
 
-    val containers = remember(state.compartments) { state.compartments.take(3) }
-    val totalRemaining = remember(containers) { containers.sumOf { it.remainingQuantity } }
-    val totalDropped = remember(containers) {
-        containers.sumOf { comp ->
-            val cap = if (comp.initialQuantity > 0) comp.initialQuantity else 5
-            (cap - comp.remainingQuantity).coerceAtLeast(0)
-        }
-    }
-    val lowStockCount = remember(containers) { containers.count { it.isLowStock } }
+    val lowStockCount = remember(state.medicines) { state.medicines.count { it.isLowStock } }
+    val online = state.deviceStatus.isOnline
+    val dropLogsItemIndex = 6 +
+        (if (orderedAlarms.isEmpty()) 1 else orderedAlarms.size) +
+        1 + state.medicines.size + 1 +
+        (if (state.alarms.isEmpty()) 1 else state.alarms.size)
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
@@ -675,7 +698,7 @@ private fun HomeDashboardScreen(
                         .clip(CircleShape)
                         .clickable {
                             coroutineScope.launch {
-                                listState.animateScrollToItem(index = 7)
+                                listState.animateScrollToItem(index = dropLogsItemIndex)
                             }
                         },
                     contentAlignment = Alignment.Center
@@ -692,45 +715,76 @@ private fun HomeDashboardScreen(
                             .padding(top = 6.dp, end = 6.dp)
                             .size(9.dp)
                             .clip(CircleShape)
-                            .background(if (lowStockCount > 0) Color(0xFFEF4444) else InkDark)
+                            .background(if (lowStockCount > 0 || !online) StatusRed else InkDark)
                     )
                 }
             }
         }
 
-        // 2. Month Header
+        // 2. Month Header + Compact Online / RTC Status Pill
         item {
             val parts = monthOptions[monthIndex].split(" ")
             val mName = parts.firstOrNull() ?: "November"
             val mYear = parts.getOrNull(1) ?: "2026"
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.clickable {
-                    monthIndex = (monthIndex + 1) % monthOptions.size
-                }
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = buildAnnotatedString {
-                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = InkDark)) {
-                            append("$mName ")
-                        }
-                        withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = InkDark)) {
-                            append(mYear)
-                        }
-                    },
-                    fontSize = 16.sp
-                )
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = "Change month",
-                    tint = InkDark,
-                    modifier = Modifier.size(18.dp)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable {
+                        monthIndex = (monthIndex + 1) % monthOptions.size
+                    }
+                ) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = InkDark)) {
+                                append("$mName ")
+                            }
+                            withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = InkDark)) {
+                                append(mYear)
+                            }
+                        },
+                        fontSize = 16.sp
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Change month",
+                        tint = InkDark,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (online) StatusGreenBg else StatusRedBg,
+                    modifier = Modifier.clickable { onNavigate(AppPage.Settings) }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (online) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = if (online) StatusGreen else StatusRed,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (online) "RTC Synced" else "Offline · RTC",
+                            color = if (online) StatusGreen else StatusRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
 
-        // 3. 7 Vertical-Oval Date Pills
+        // 3. 7 Vertical-Oval Date Pills (Signature MediKit Date Strip)
         item {
             Row(
                 modifier = Modifier
@@ -738,7 +792,7 @@ private fun HomeDashboardScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                dateItems.forEachIndexed { idx, (dayNum, wkName) ->
+                dateItems.forEachIndexed { idx, (dayNum, wkName, _) ->
                     val selected = idx == selectedDateIndex
                     Column(
                         modifier = Modifier
@@ -767,12 +821,93 @@ private fun HomeDashboardScreen(
             }
         }
 
-        // 4. "To take" header + circular < > arrows
+        // 4. Medicine Analytics Card (Styled in Signature ForestTeal + WarmGold)
+        item {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = ForestTeal,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Analytics, contentDescription = null, tint = WarmGold, modifier = Modifier.size(19.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text("Medicine Analytics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
+                        Surface(shape = RoundedCornerShape(12.dp), color = MutedTeal) {
+                            Text(
+                                text = "${state.analytics.totalGiven} given · ${state.analytics.totalRemaining}/12 left",
+                                color = WarmGold,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AnalyticsMiniPill("Given", "${state.analytics.totalGiven}", Modifier.weight(1f))
+                        AnalyticsMiniPill("Remaining", "${state.analytics.totalRemaining}/12", Modifier.weight(1f))
+                        AnalyticsMiniPill("Verified", "${state.analytics.adherencePercent}%", Modifier.weight(1f))
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        state.medicines.forEach { med ->
+                            val frac = (med.remainingQty.toFloat() / 4f).coerceIn(0f, 1f)
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${med.displayName} (S${med.startSlot}–S${med.endSlot})",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${med.givenQty} given · ${med.remainingQty}/4",
+                                        color = WarmGold,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = WarmGold,
+                                    trackColor = MutedTeal
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. "To take" header + "+ Add Alarm" + circular < > arrows
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp),
+                    .padding(top = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -782,20 +917,36 @@ private fun HomeDashboardScreen(
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = WarmGold,
+                        modifier = Modifier.clickable { onNavigate(AppPage.AddAlarm) }
+                    ) {
+                        Text(
+                            text = "+ Add Alarm",
+                            color = InkDark,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                     CircleArrowButton(
                         icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                         onClick = {
-                            if (enabledSchedules.isNotEmpty()) {
-                                scheduleOffset = (scheduleOffset - 1 + enabledSchedules.size) % enabledSchedules.size
+                            if (activeAlarmsForDay.isNotEmpty()) {
+                                alarmOffset = (alarmOffset - 1 + activeAlarmsForDay.size) % activeAlarmsForDay.size
                             }
                         }
                     )
                     CircleArrowButton(
                         icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         onClick = {
-                            if (enabledSchedules.isNotEmpty()) {
-                                scheduleOffset = (scheduleOffset + 1) % enabledSchedules.size
+                            if (activeAlarmsForDay.isNotEmpty()) {
+                                alarmOffset = (alarmOffset + 1) % activeAlarmsForDay.size
                             }
                         }
                     )
@@ -803,48 +954,73 @@ private fun HomeDashboardScreen(
             }
         }
 
-        // 5. Dose cards ("Probiotic, 250mg" + gold peek "Loratadine. 10mg ✓")
-        itemsIndexed(
-            items = orderedSchedules,
-            key = { index, sched -> "sched_${sched.id}_$index" }
-        ) { idx, sched ->
-            val comp = containers.firstOrNull { it.id == sched.compartmentId }
-                ?: Compartment(
-                    id = sched.compartmentId,
-                    medicineName = "Container ${sched.compartmentId}",
-                    initialQuantity = 5,
-                    remainingQuantity = 5,
-                    lowStockLimit = 1
+        // 6. Swipeable Dose Cards (Signature White Cutout Halo + Warm Gold Reveal)
+        if (orderedAlarms.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = SoftCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "No alarms set yet. Tap + Add Alarm to schedule from your 3 medicines.",
+                            color = InkMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Button(
+                            onClick = { onNavigate(AppPage.AddAlarm) },
+                            shape = RoundedCornerShape(18.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
+                        ) {
+                            Text("+ Alarm", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = orderedAlarms,
+                key = { idx, alm -> "dose_${alm.id}_$idx" }
+            ) { idx, alarm ->
+                val med = state.medicines.firstOrNull { it.id == alarm.medicineId }
+                    ?: MedicineSlotGroup(id = alarm.medicineId, name = alarm.medicineName)
+                ToTakeDoseCard(
+                    alarm = alarm,
+                    medicine = med,
+                    defaultPeekGold = idx == 1,
+                    onDropNow = { onDropMedicine(med.id, alarm.quantity) },
+                    onDeleteAlarm = { onDeleteAlarm(alarm.id) }
                 )
-            ToTakeDoseCard(
-                schedule = sched,
-                compartment = comp,
-                defaultPeekGold = idx == 1,
-                onConfirmTaken = { onMarkTaken(comp.id, sched.tabletsPerDose) }
-            )
+            }
         }
 
-        // 6. Merged Section 1: Real-Time 3 Medicine Containers (5 Pills Each)
+        // 7. 12-Slot Wheel Medicine Cards (3 Medicines × 4 Physical Single-Pill Slots)
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Medicine Containers",
+                    text = "12-Slot Wheel (3 × 4)",
                     color = InkDark,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = ForestTeal
-                ) {
+                Surface(shape = RoundedCornerShape(14.dp), color = ForestTeal) {
                     Text(
-                        text = "$totalRemaining/15 left · $totalDropped dropped",
+                        text = "${state.analytics.totalRemaining}/12 left · ${state.analytics.totalGiven} given",
                         color = WarmGold,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -855,13 +1031,9 @@ private fun HomeDashboardScreen(
         }
 
         itemsIndexed(
-            items = containers,
-            key = { _, comp -> "container_${comp.id}" }
-        ) { _, comp ->
-            val capacity = if (comp.initialQuantity > 0) comp.initialQuantity else 5
-            val remaining = comp.remainingQuantity.coerceIn(0, capacity)
-            val dropped = (capacity - remaining).coerceAtLeast(0)
-
+            items = state.medicines,
+            key = { _, med -> "wheel_med_${med.id}" }
+        ) { _, med ->
             Surface(
                 shape = RoundedCornerShape(28.dp),
                 color = SoftCard,
@@ -885,141 +1057,170 @@ private fun HomeDashboardScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 PillArtwork(
-                                    pillForm = comp.pillForm,
-                                    accentColor = Color(comp.colorHex),
+                                    isTablet = med.id % 2 == 0,
+                                    accentColor = medAccentColor(med.id),
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Container ${comp.id} · ${comp.pillForm}",
+                                    text = "Medicine ${med.id} · Slots ${med.startSlot}–${med.endSlot}",
                                     color = InkMuted,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = "${comp.medicineName} (${comp.dosage})",
+                                    text = if (med.dosage.isNotBlank()) "${med.displayName} (${med.dosage})" else med.displayName,
                                     color = InkDark,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (comp.isLowStock) Color(0xFFFEE2E2) else Color.White
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .clickable { editingMedicine = med },
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "$remaining/$capacity left",
-                                color = if (comp.isLowStock) Color(0xFFDC2626) else ForestTeal,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            Icon(
+                                Icons.Rounded.Edit,
+                                contentDescription = "Edit ${med.displayName}",
+                                tint = ForestTeal,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
 
-                    // 5 Visual Pill Dots + Exact Remaining / Dropped Count
+                    // 4 Physical Single-Pill Slot Dots + Remaining / Given Pill Badge
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            for (slotPill in 1..capacity) {
-                                val filled = slotPill <= remaining
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (slot in med.startSlot..med.endSlot) {
+                                val filled = state.deviceStatus.isSlotFilled(slot) &&
+                                    (slot - med.startSlot) < med.remainingQty
                                 Box(
                                     modifier = Modifier
-                                        .size(16.dp)
+                                        .size(22.dp)
                                         .clip(CircleShape)
                                         .background(if (filled) ForestTeal else Color.White)
                                         .border(
                                             width = 1.5.dp,
                                             color = if (filled) ForestTeal else Color(0xFFCBD5E1),
                                             shape = CircleShape
-                                        )
-                                )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "$slot",
+                                        color = if (filled) Color.White else InkMuted,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
-                        Text(
-                            text = "$dropped dropped",
-                            color = InkMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (med.isLowStock) StatusRedBg else Color.White
+                        ) {
+                            Text(
+                                text = "${med.remainingQty}/4 left · ${med.givenQty} given",
+                                color = if (med.isLowStock) StatusRed else ForestTeal,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
 
-                    // Manual Drop + Refill to 5 Actions
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = { onMarkTaken(comp.id, 1) },
-                            enabled = remaining > 0,
+                            onClick = { onDropMedicine(med.id, 1) },
+                            enabled = med.remainingQty > 0,
                             shape = RoundedCornerShape(20.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ForestTeal,
                                 disabledContainerColor = Color(0xFFCBD5E1)
                             ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = if (remaining > 0) "Drop 1 Pill" else "Empty",
+                                text = if (med.remainingQty > 0) "Drop 1 Pill" else "Empty",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
+                                fontSize = 12.sp
                             )
                         }
 
-                        if (remaining < capacity) {
-                            Button(
-                                onClick = { onRefillContainer(comp.id) },
-                                shape = RoundedCornerShape(20.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = WarmGold,
-                                    contentColor = InkDark
-                                ),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Text("Refill to 5", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            }
+                        Button(
+                            onClick = { editingMedicine = med },
+                            shape = RoundedCornerShape(20.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WarmGold,
+                                contentColor = InkDark
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Edit / Load", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
 
-        // 7. Merged Section 2: Automated Schedules
+        // 8. Synced RTC Alarms List
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Automated Schedules",
-                    color = InkDark,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Column {
+                    Text(
+                        text = "Synced Alarms",
+                        color = InkDark,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (state.isEspAlarmSynced) {
+                            "ESP8266 EEPROM: ${state.deviceStatus.syncedAlarmCount} active · RTC retained"
+                        } else if (state.alarms.isNotEmpty()) {
+                            "Phone AlarmManager active · ESP8266 sync queued"
+                        } else {
+                            "Stored on ESP8266 EEPROM until deleted"
+                        },
+                        color = if (state.isEspAlarmSynced) StatusGreen else InkMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = WarmGold,
-                    modifier = Modifier.clickable { onNavigate(AppPage.AddMedicine) }
+                    modifier = Modifier.clickable { onNavigate(AppPage.AddAlarm) }
                 ) {
                     Text(
-                        text = "+ Automate",
+                        text = "+ Set Alarm",
                         color = InkDark,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -1029,15 +1230,11 @@ private fun HomeDashboardScreen(
             }
         }
 
-        if (state.schedules.isEmpty()) {
+        if (state.alarms.isEmpty()) {
             item {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = SoftCard,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Surface(shape = RoundedCornerShape(24.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "No automated schedule set. Tap + below to schedule which container dispenses at what time.",
+                        text = "No RTC alarms yet. Tap + below to choose a medicine, set multiple times, and add skip dates.",
                         color = InkMuted,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp)
@@ -1046,16 +1243,10 @@ private fun HomeDashboardScreen(
             }
         } else {
             itemsIndexed(
-                items = state.schedules,
-                key = { idx, sched -> "auto_${sched.id}_$idx" }
-            ) { _, sched ->
-                val comp = containers.firstOrNull { it.id == sched.compartmentId }
-                val medName = comp?.medicineName ?: "Container ${sched.compartmentId}"
-                Surface(
-                    shape = RoundedCornerShape(26.dp),
-                    color = SoftCard,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                items = state.alarms,
+                key = { idx, alm -> "alm_${alm.id}_$idx" }
+            ) { _, alarm ->
+                Surface(shape = RoundedCornerShape(26.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1076,26 +1267,34 @@ private fun HomeDashboardScreen(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(
-                                    text = "${format12h(sched.time)} · $medName",
+                                    text = "${alarm.medicineName} · ${alarm.quantity} pill(s)",
                                     fontWeight = FontWeight.Bold,
                                     color = InkDark,
                                     fontSize = 14.sp
                                 )
                                 Text(
-                                    text = "Container ${sched.compartmentId} · Drop ${sched.tabletsPerDose} pill(s) · ${sched.activeDays.joinToString()}",
-                                    fontSize = 11.sp,
-                                    color = InkMuted
+                                    text = alarm.times.joinToString(" · ") { format12h(it) },
+                                    fontSize = 12.sp,
+                                    color = ForestTeal,
+                                    fontWeight = FontWeight.SemiBold
                                 )
+                                if (alarm.skipDates.isNotEmpty()) {
+                                    Text(
+                                        text = "Skip: ${alarm.skipDates.joinToString(", ")}",
+                                        fontSize = 11.sp,
+                                        color = StatusRed
+                                    )
+                                }
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             MediKitIconSwitch(
-                                checked = sched.enabled,
+                                checked = alarm.enabled,
                                 icon = Icons.Rounded.Notifications,
-                                onCheckedChange = { onToggleSchedule(sched.id, it) }
+                                onCheckedChange = { onToggleAlarm(alarm.id, it) }
                             )
-                            IconButton(onClick = { onDeleteSchedule(sched.id) }) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Delete schedule", tint = InkMuted)
+                            IconButton(onClick = { onDeleteAlarm(alarm.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete alarm", tint = InkMuted)
                             }
                         }
                     }
@@ -1103,12 +1302,12 @@ private fun HomeDashboardScreen(
             }
         }
 
-        // 8. Merged Section 3: Real-Time Pill Drop Logs
+        // 9. Real-Time Pill Drop Logs
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1120,7 +1319,7 @@ private fun HomeDashboardScreen(
                 )
                 Surface(shape = RoundedCornerShape(14.dp), color = SoftCard) {
                     Text(
-                        text = "${state.dispensingHistory.size} drops",
+                        text = "${state.history.size} logs",
                         color = ForestTeal,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -1130,15 +1329,11 @@ private fun HomeDashboardScreen(
             }
         }
 
-        if (state.dispensingHistory.isEmpty()) {
+        if (state.history.isEmpty()) {
             item {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = SoftCard,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Surface(shape = RoundedCornerShape(24.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "No pills dropped yet. Tap 'Drop 1 Pill' on any container or ✓ on a card above to record a real-time drop.",
+                        text = "No pills dropped yet. Verified RTC alarm drops and manual drops appear here.",
                         color = InkMuted,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp)
@@ -1147,15 +1342,10 @@ private fun HomeDashboardScreen(
             }
         } else {
             itemsIndexed(
-                items = state.dispensingHistory,
-                key = { idx, ev -> "drop_${ev.id}_$idx" }
+                items = state.history.take(15),
+                key = { idx, ev -> "log_${ev.id}_$idx" }
             ) { _, ev ->
-                val remNow = containers.firstOrNull { it.id == ev.compartmentId }?.remainingQuantity
-                Surface(
-                    shape = RoundedCornerShape(26.dp),
-                    color = SoftCard,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Surface(shape = RoundedCornerShape(26.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1172,16 +1362,13 @@ private fun HomeDashboardScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Container ${ev.compartmentId} · ${ev.medicineName}",
+                                text = "Slot ${ev.slotNumber} · ${ev.medicineName}",
                                 fontWeight = FontWeight.Bold,
                                 color = InkDark,
                                 fontSize = 14.sp
                             )
                             Text(
-                                text = buildString {
-                                    append("Dropped ${ev.detectedQuantity} pill(s) · ${formatTimestamp(ev.timestamp)}")
-                                    if (remNow != null) append(" · $remNow/5 left")
-                                },
+                                text = "${if (ev.source == "rtc_alarm") "RTC Alarm" else "Manual"} · ${ev.dispensedQty} given · ${formatTimestampMs(ev.timestampMs)}",
                                 fontSize = 11.sp,
                                 color = InkMuted
                             )
@@ -1190,11 +1377,43 @@ private fun HomeDashboardScreen(
                             text = ev.status.uppercase(Locale.US),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = ForestTeal
+                            color = if (ev.status.equals("completed", ignoreCase = true)) ForestTeal else StatusRed
                         )
                     }
                 }
             }
+        }
+    }
+
+    editingMedicine?.let { target ->
+        EditMedicineDialog(
+            medicine = target,
+            onDismiss = { editingMedicine = null },
+            onSave = { name, dosage, loadedQty ->
+                onSaveMedicine(target.id, name, dosage, loadedQty)
+                editingMedicine = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun AnalyticsMiniPill(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MutedTeal,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(value, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text(label, color = Color(0xFFC4D3D0), fontSize = 11.sp)
         }
     }
 }
@@ -1208,19 +1427,16 @@ private fun PortraitAvatar(modifier: Modifier = Modifier) {
     ) {
         val w = size.width
         val h = size.height
-        // Shirt shoulders
         drawCircle(
             color = Color(0xFFB5545D),
             radius = w * 0.42f,
             center = Offset(w * 0.5f, h * 0.96f)
         )
-        // Face
         drawCircle(
             color = Color(0xFFE7B697),
             radius = w * 0.24f,
             center = Offset(w * 0.5f, h * 0.46f)
         )
-        // Hair crown
         drawArc(
             color = Color(0xFF3E2924),
             startAngle = 190f,
@@ -1251,14 +1467,15 @@ private fun CircleArrowButton(
 
 @Composable
 private fun ToTakeDoseCard(
-    schedule: MedicineSchedule,
-    compartment: Compartment,
+    alarm: MedicineAlarm,
+    medicine: MedicineSlotGroup,
     defaultPeekGold: Boolean,
-    onConfirmTaken: () -> Unit
+    onDropNow: () -> Unit,
+    onDeleteAlarm: () -> Unit
 ) {
-    var revealed by remember(schedule.id, defaultPeekGold) { mutableStateOf(defaultPeekGold) }
+    var revealed by remember(alarm.id, defaultPeekGold) { mutableStateOf(defaultPeekGold) }
     val endPadding by animateDpAsState(
-        targetValue = if (revealed) 68.dp else 0.dp,
+        targetValue = if (revealed) 112.dp else 0.dp,
         label = "doseCardReveal"
     )
 
@@ -1268,7 +1485,6 @@ private fun ToTakeDoseCard(
             .height(106.dp),
         contentAlignment = Alignment.CenterStart
     ) {
-        // Warm Gold right action card exposed behind the pill card
         if (endPadding > 0.dp) {
             Row(
                 modifier = Modifier
@@ -1276,29 +1492,54 @@ private fun ToTakeDoseCard(
                     .padding(start = 38.dp)
                     .clip(RoundedCornerShape(34.dp))
                     .background(WarmGold)
-                    .clickable {
-                        onConfirmTaken()
-                        revealed = false
-                    }
-                    .padding(end = 22.dp),
-                horizontalArrangement = Arrangement.End,
+                    .padding(end = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "Mark dose taken",
-                    tint = InkDark,
-                    modifier = Modifier.size(26.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(StatusRedBg)
+                        .clickable {
+                            onDeleteAlarm()
+                            revealed = false
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "Delete alarm",
+                        tint = StatusRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(ForestTeal)
+                        .clickable {
+                            onDropNow()
+                            revealed = false
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Drop dose now",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
 
-        // Foreground pill card with white circular left cutout halo + 3D pill artwork
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(end = endPadding)
-                .pointerInput(schedule.id) {
+                .pointerInput(alarm.id) {
                     detectHorizontalDragGestures { _, dragAmount ->
                         if (dragAmount < -12f) revealed = true
                         else if (dragAmount > 12f) revealed = false
@@ -1312,31 +1553,25 @@ private fun ToTakeDoseCard(
                     .padding(start = if (revealed) 28.dp else 0.dp)
                     .clip(RoundedCornerShape(34.dp))
                     .background(SoftCard)
-                    .clickable {
-                        if (revealed) {
-                            onConfirmTaken()
-                            revealed = false
-                        } else {
-                            revealed = true
-                        }
-                    }
+                    .clickable { revealed = !revealed }
                     .padding(start = if (revealed) 56.dp else 94.dp, end = 22.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${schedule.tabletsPerDose} pill, once per day",
+                        text = "${alarm.quantity} pill(s) · Slots ${medicine.startSlot}–${medicine.endSlot} (${medicine.remainingQty}/4 left)",
                         color = InkMuted,
                         fontSize = 12.sp,
                         maxLines = 1
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "${compartment.medicineName}. ${compartment.dosage}",
+                        text = if (medicine.dosage.isNotBlank()) "${medicine.displayName}, ${medicine.dosage}" else medicine.displayName,
                         color = InkDark,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1348,16 +1583,17 @@ private fun ToTakeDoseCard(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = format12h(schedule.time),
+                            text = alarm.times.joinToString(", ") { format12h(it) },
                             color = InkDark,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
 
-            // Left circular pill icon (with crisp white outer ring cutout when peeked!)
             Box(
                 modifier = Modifier
                     .padding(start = if (revealed) 0.dp else 14.dp)
@@ -1374,8 +1610,8 @@ private fun ToTakeDoseCard(
                     contentAlignment = Alignment.Center
                 ) {
                     PillArtwork(
-                        pillForm = compartment.pillForm,
-                        accentColor = Color(compartment.colorHex),
+                        isTablet = medicine.id % 2 == 0,
+                        accentColor = medAccentColor(medicine.id),
                         modifier = Modifier.size(38.dp)
                     )
                 }
@@ -1386,12 +1622,12 @@ private fun ToTakeDoseCard(
 
 @Composable
 private fun PillArtwork(
-    pillForm: String,
+    isTablet: Boolean,
     accentColor: Color,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
-        if (pillForm == "Tablets") {
+        if (isTablet) {
             val r = size.minDimension * 0.42f
             drawCircle(color = Color(0xFFE0E5EA), radius = r, center = Offset(center.x + 2f, center.y + 3f))
             drawCircle(color = Color.White, radius = r)
@@ -1403,13 +1639,6 @@ private fun PillArtwork(
                 strokeWidth = 2.dp.toPx(),
                 cap = StrokeCap.Round
             )
-        } else if (pillForm == "Drops") {
-            val p = Path().apply {
-                moveTo(center.x, size.height * 0.1f)
-                cubicTo(size.width * 0.85f, size.height * 0.52f, size.width * 0.82f, size.height * 0.9f, center.x, size.height * 0.9f)
-                cubicTo(size.width * 0.18f, size.height * 0.9f, size.width * 0.15f, size.height * 0.52f, center.x, size.height * 0.1f)
-            }
-            drawPath(p, color = accentColor)
         } else {
             rotate(degrees = -42f) {
                 val w = size.width * 0.44f
@@ -1441,7 +1670,7 @@ private fun PillArtwork(
 }
 
 // -----------------------------------------------------------------------------
-// Bottom Navigation Bar (3 Tabs + Flowing Liquid Water-Drop & Wave Motion)
+// Bottom Navigation Bar (EXACT Original Flowing Liquid Water-Drop & Wave Motion)
 // -----------------------------------------------------------------------------
 @Composable
 private fun CurvedBottomBar(
@@ -1489,7 +1718,6 @@ private fun CurvedBottomBar(
             val tabWidth = w / tabCount
             val settlePeakY = 7.dp.toPx()
 
-            // Crisp top divider line across the full width
             drawLine(
                 color = ForestTeal.copy(alpha = 0.08f),
                 start = Offset(0f, 1.dp.toPx()),
@@ -1612,11 +1840,11 @@ private fun CurvedBottomBar(
             )
             BottomNavIcon(
                 icon = Icons.Rounded.Add,
-                label = "Automate",
-                selected = activePage == AppPage.AddMedicine,
+                label = "Set Alarm",
+                selected = activePage == AppPage.AddAlarm,
                 iconSize = 27.dp,
                 modifier = Modifier.weight(1f),
-                onClick = { onSelectPage(AppPage.AddMedicine) }
+                onClick = { onSelectPage(AppPage.AddAlarm) }
             )
             BottomNavIcon(
                 icon = Icons.Rounded.Settings,
@@ -1635,7 +1863,7 @@ private fun BottomNavIcon(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
-    iconSize: androidx.compose.ui.unit.Dp = 24.dp,
+    iconSize: Dp = 24.dp,
     onClick: () -> Unit
 ) {
     val iconColor by animateColorAsState(
@@ -1683,36 +1911,26 @@ private fun BottomNavIcon(
 }
 
 // -----------------------------------------------------------------------------
-// Screen 3: "Capsules" Add Medicine & Schedule (Matches Right Reference Screen)
+// Screen 3 (+ Tab): Set Alarm from Registered Medicines (Same Curved Header UI!)
 // -----------------------------------------------------------------------------
 @Composable
-private fun AddCapsulesScreen(
-    compartments: List<Compartment>,
+private fun AddAlarmScreen(
+    medicines: List<MedicineSlotGroup>,
     onBack: () -> Unit,
-    onSave: (Int, String, String, String, Long, String, Int, List<String>, Boolean) -> Unit
+    onSaveAlarm: (Int, List<String>, Int, List<String>, Boolean) -> Unit
 ) {
-    val forms = listOf("Tablets", "Capsules", "Drops")
-    var selectedForm by remember { mutableStateOf("Capsules") }
-    var selectedComp by remember { mutableIntStateOf(2) }
-    var pillName by remember { mutableStateOf(compartments.getOrNull(1)?.medicineName ?: "Loratadine") }
-    var dosage by remember { mutableStateOf(compartments.getOrNull(1)?.dosage ?: "10mg") }
-    var timeText by remember { mutableStateOf("09:00") }
-    var tabletsPerDose by remember { mutableIntStateOf(1) }
+    var selectedMedId by remember { mutableIntStateOf(1) }
+    var quantity by remember { mutableIntStateOf(1) }
+    var customTimeText by remember { mutableStateOf("08:00") }
+    val selectedTimes = remember { mutableStateListOf("08:00") }
     var notifyEnabled by remember { mutableStateOf(true) }
-    var selectedColor by remember { mutableStateOf(SwatchPalette[2]) }
-    var showMedicineDropdown by remember { mutableStateOf(false) }
-    val presetMedicines = remember {
-        listOf(
-            "Loratadine" to "10mg",
-            "Probiotic" to "250mg",
-            "Vitamin D3" to "1000IU",
-            "Aspirin" to "75mg",
-            "Metformin" to "500mg",
-            "Omega-3" to "500mg"
-        )
-    }
-    val selectedDays = remember { mutableStateListOf("Wed") }
-    val allDays = listOf("Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon")
+    var customSkipDate by remember { mutableStateOf("") }
+    val skipDates = remember { mutableStateListOf<String>() }
+
+    val selectedMed = medicines.firstOrNull { it.id == selectedMedId } ?: medicines.first()
+    val maxQty = selectedMed.remainingQty.coerceAtLeast(1)
+    if (quantity > maxQty) quantity = maxQty
+    val nextDays = remember { buildNextSevenDates() }
 
     Column(
         modifier = Modifier
@@ -1720,6 +1938,7 @@ private fun AddCapsulesScreen(
             .background(Color.White)
             .verticalScroll(rememberScrollState())
     ) {
+        // Exact Original Curved Forest-Teal Header with White Center Upward Notch
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1744,19 +1963,20 @@ private fun AddCapsulesScreen(
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                        forms.forEach { form ->
-                            val active = form == selectedForm
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        medicines.forEach { med ->
+                            val active = med.id == selectedMedId
                             Text(
-                                text = form,
+                                text = med.displayName,
                                 color = if (active) Color.White else SoftMint,
-                                fontSize = if (active) 18.sp else 15.sp,
+                                fontSize = if (active) 17.sp else 14.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                modifier = Modifier.clickable { selectedForm = form }
+                                maxLines = 1,
+                                modifier = Modifier.clickable { selectedMedId = med.id }
                             )
                         }
                     }
-                    Spacer(Modifier.width(40.dp))
+                    Spacer(Modifier.width(36.dp))
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -1765,29 +1985,31 @@ private fun AddCapsulesScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val prevId = if (selectedMedId == 1) 3 else selectedMedId - 1
+                    val nextId = if (selectedMedId == 3) 1 else selectedMedId + 1
                     Box(
                         modifier = Modifier
                             .offset(x = (-32).dp)
                             .size(88.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFC2D4D1))
-                            .clickable { selectedForm = "Tablets" },
+                            .clickable { selectedMedId = prevId },
                         contentAlignment = Alignment.Center
                     ) {
-                        PillArtwork("Tablets", Color.White, Modifier.size(40.dp))
+                        PillArtwork(prevId % 2 == 0, Color.White, Modifier.size(38.dp))
                     }
 
                     Box(
                         modifier = Modifier
-                            .size(150.dp)
+                            .size(146.dp)
                             .clip(CircleShape)
-                            .background(Color(selectedColor)),
+                            .background(medAccentColor(selectedMedId)),
                         contentAlignment = Alignment.Center
                     ) {
                         PillArtwork(
-                            pillForm = selectedForm,
+                            isTablet = selectedMedId % 2 == 0,
                             accentColor = Color(0xFFE7EAEE),
-                            modifier = Modifier.size(86.dp)
+                            modifier = Modifier.size(82.dp)
                         )
                     }
 
@@ -1797,15 +2019,15 @@ private fun AddCapsulesScreen(
                             .size(88.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFB3CCC8))
-                            .clickable { selectedForm = "Drops" },
+                            .clickable { selectedMedId = nextId },
                         contentAlignment = Alignment.Center
                     ) {
-                        PillArtwork("Drops", Color.White, Modifier.size(36.dp))
+                        PillArtwork(nextId % 2 == 0, Color.White, Modifier.size(38.dp))
                     }
                 }
             }
 
-            // Smooth white upward circular notch at the bottom center of dark-teal header
+            // Signature Smooth White Upward Circular Notch
             Canvas(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -1836,83 +2058,130 @@ private fun AddCapsulesScreen(
                 .padding(horizontal = 22.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("Pills name", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-
-            Box(modifier = Modifier.fillMaxWidth()) {
-                TextField(
-                    value = pillName,
-                    onValueChange = { pillName = it },
-                    leadingIcon = { Icon(Icons.Rounded.Medication, contentDescription = null, tint = InkMuted) },
-                    trailingIcon = {
-                        IconButton(onClick = { showMedicineDropdown = !showMedicineDropdown }) {
-                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Select medicine", tint = InkMuted)
+            // 1. Registered Medicine Selector (Slots 1-4, 5-8, 9-12)
+            Text("Select Medicine", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                medicines.forEach { med ->
+                    val selected = selectedMedId == med.id
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (selected) ForestTeal else SoftCard,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { selectedMedId = med.id }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Slots ${med.startSlot}–${med.endSlot}",
+                                color = if (selected) WarmGold else InkMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = med.displayName,
+                                color = if (selected) Color.White else InkDark,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${med.remainingQty}/4 pills",
+                                color = if (selected) Color(0xFFD0E0DD) else ForestTeal,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
-                    },
-                    placeholder = { Text("Loratadine") },
-                    shape = RoundedCornerShape(28.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = SoftCard,
-                        unfocusedContainerColor = SoftCard,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
-                DropdownMenu(
-                    expanded = showMedicineDropdown,
-                    onDismissRequest = { showMedicineDropdown = false }
-                ) {
-                    presetMedicines.forEach { (medName, medDosage) ->
-                        DropdownMenuItem(
-                            text = { Text("$medName ($medDosage)") },
-                            onClick = {
-                                pillName = medName
-                                dosage = medDosage
-                                showMedicineDropdown = false
-                            }
-                        )
                     }
                 }
             }
 
-            // Slot 1..6 pills
+            // 2. Quantity to Dispense
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(SoftCard)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Quantity per Alarm", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Available: ${selectedMed.remainingQty}/4 loaded", color = InkMuted, fontSize = 11.sp)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        "-",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        modifier = Modifier
+                            .clickable { if (quantity > 1) quantity-- }
+                            .padding(horizontal = 10.dp)
+                    )
+                    Text("$quantity / $maxQty", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestTeal)
+                    Text(
+                        "+",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        modifier = Modifier
+                            .clickable { if (quantity < maxQty) quantity++ }
+                            .padding(horizontal = 10.dp)
+                    )
+                }
+            }
+
+            // 3. Multiple Alarm Times
+            Text("Alarm Times (Select Multiple)", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                (1..6).forEach { slot ->
-                    val selected = selectedComp == slot
+                listOf("08:00", "09:00", "13:00", "18:00", "21:00").forEach { preset ->
+                    val picked = preset in selectedTimes
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (selected) ForestTeal else SoftCard,
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (picked) WarmGold else SoftCard,
                         modifier = Modifier.clickable {
-                            selectedComp = slot
-                            compartments.getOrNull(slot - 1)?.let {
-                                pillName = it.medicineName
-                                dosage = it.dosage
-                            }
+                            if (picked && selectedTimes.size > 1) selectedTimes.remove(preset)
+                            else if (!picked) selectedTimes.add(preset)
                         }
                     ) {
                         Text(
-                            text = "Slot $slot",
-                            color = if (selected) Color.White else InkDark,
-                            fontSize = 13.sp,
+                            text = format12h(preset),
+                            color = InkDark,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 TextField(
-                    value = dosage,
-                    onValueChange = { dosage = it },
-                    label = { Text("Dosage") },
-                    shape = RoundedCornerShape(18.dp),
+                    value = customTimeText,
+                    onValueChange = { customTimeText = it },
+                    label = { Text("Custom Time (HH:mm)") },
+                    shape = RoundedCornerShape(20.dp),
                     colors = TextFieldDefaults.colors(
                         focusedContainerColor = SoftCard,
                         unfocusedContainerColor = SoftCard,
@@ -1922,41 +2191,59 @@ private fun AddCapsulesScreen(
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
-                TextField(
-                    value = timeText,
-                    onValueChange = { timeText = it },
-                    label = { Text("Time (HH:mm)") },
-                    shape = RoundedCornerShape(18.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = SoftCard,
-                        unfocusedContainerColor = SoftCard,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
-                    ),
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .height(56.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(SoftCard)
-                        .padding(horizontal = 8.dp)
+                Button(
+                    onClick = {
+                        val t = customTimeText.trim()
+                        if (DispenserViewModel.isValidHhMm(t) && t !in selectedTimes) {
+                            selectedTimes.add(t)
+                        }
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
+                    modifier = Modifier.height(52.dp)
                 ) {
-                    Text("-", fontWeight = FontWeight.Bold, modifier = Modifier.clickable { if (tabletsPerDose > 1) tabletsPerDose-- }.padding(6.dp))
-                    Text("$tabletsPerDose", fontWeight = FontWeight.Bold)
-                    Text("+", fontWeight = FontWeight.Bold, modifier = Modifier.clickable { if (tabletsPerDose < 10) tabletsPerDose++ }.padding(6.dp))
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
 
-            // Notification row + signature Forest-Teal bell toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                selectedTimes.sorted().forEach { t ->
+                    Surface(shape = RoundedCornerShape(14.dp), color = ForestTeal) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(format12h(t), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            if (selectedTimes.size > 1) {
+                                Spacer(Modifier.width(5.dp))
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Remove",
+                                    tint = WarmGold,
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { selectedTimes.remove(t) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Signature Notification Bell Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Notification", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Alarm & Phone Notification", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 MediKitIconSwitch(
                     checked = notifyEnabled,
                     icon = Icons.Rounded.Notifications,
@@ -1964,654 +2251,149 @@ private fun AddCapsulesScreen(
                 )
             }
 
-            // Weekday Vertical-Oval Pills (Tue / Wed ✓ / Thu / Fri ...)
+            // 5. Skip Dates ("Won't Dispense") — Signature Vertical-Oval Pills!
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.EventBusy, contentDescription = null, tint = StatusRed, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Skip Dates (Won't Dispense)", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                allDays.forEach { day ->
-                    val active = selectedDays.contains(day)
+                nextDays.forEach { (dayNum, wkName, ymd) ->
+                    val skipped = ymd in skipDates
                     Column(
                         modifier = Modifier
-                            .width(56.dp)
+                            .width(58.dp)
                             .height(94.dp)
                             .clip(RoundedCornerShape(28.dp))
-                            .background(if (active) ForestTeal else SoftCard)
+                            .background(if (skipped) ForestTeal else SoftCard)
                             .clickable {
-                                if (active && selectedDays.size > 1) selectedDays.remove(day)
-                                else if (!active) selectedDays.add(day)
+                                if (skipped) skipDates.remove(ymd) else skipDates.add(ymd)
                             }
-                            .padding(vertical = 12.dp),
+                            .padding(vertical = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = day,
-                            color = if (active) Color.White else InkMuted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = dayNum,
+                                color = if (skipped) Color.White else InkDark,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = wkName,
+                                color = if (skipped) Color(0xFFB5C7C4) else InkMuted,
+                                fontSize = 11.sp
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
+                                .size(30.dp)
                                 .clip(CircleShape)
-                                .background(if (active) WarmGold else Color.White),
+                                .background(if (skipped) WarmGold else Color.White),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                Icons.Rounded.Check,
+                                imageVector = if (skipped) Icons.Rounded.Close else Icons.Rounded.Check,
                                 contentDescription = null,
-                                tint = if (active) InkDark else Color(0xFFC2C9CE),
-                                modifier = Modifier.size(17.dp)
+                                tint = if (skipped) InkDark else Color(0xFFC2C9CE),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
                 }
             }
 
-            Text("Colors", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                SwatchPalette.forEach { colorLong ->
-                    val isSel = selectedColor == colorLong
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color(colorLong))
-                            .then(
-                                if (isSel) Modifier.border(3.dp, ForestTeal, CircleShape)
-                                else Modifier
-                            )
-                            .clickable { selectedColor = colorLong }
-                    )
+                TextField(
+                    value = customSkipDate,
+                    onValueChange = { customSkipDate = it },
+                    label = { Text("Skip Date (YYYY-MM-DD)") },
+                    placeholder = { Text("2026-12-05") },
+                    shape = RoundedCornerShape(20.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = SoftCard,
+                        unfocusedContainerColor = SoftCard,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                Button(
+                    onClick = {
+                        val d = customSkipDate.trim()
+                        if (DispenserViewModel.isValidDateYmd(d) && d !in skipDates) {
+                            skipDates.add(d)
+                            customSkipDate = ""
+                        }
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmGold, contentColor = InkDark),
+                    modifier = Modifier.height(52.dp)
+                ) {
+                    Text("Skip", fontWeight = FontWeight.Bold)
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Button(
                 onClick = {
-                    onSave(
-                        selectedComp,
-                        pillName.ifBlank { "Medicine $selectedComp" },
-                        dosage.ifBlank { "250mg" },
-                        selectedForm,
-                        selectedColor,
-                        if (isValidHhMm(timeText)) timeText.trim() else "09:00",
-                        tabletsPerDose,
-                        selectedDays.toList(),
+                    onSaveAlarm(
+                        selectedMedId,
+                        selectedTimes.toList(),
+                        quantity,
+                        skipDates.toList(),
                         notifyEnabled
                     )
                 },
+                enabled = selectedTimes.isNotEmpty(),
                 shape = RoundedCornerShape(28.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
             ) {
-                Text("Save to Drug Cabinet", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    text = "Save Alarm for ${selectedMed.displayName}",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
             }
         }
     }
 }
 
 // -----------------------------------------------------------------------------
-// Page 2: 6-Compartment Smart Rotary Cabinet Page
-// -----------------------------------------------------------------------------
-@Composable
-private fun CabinetCompartmentsScreen(
-    state: DispenserUiState,
-    onOpenAdd: () -> Unit,
-    onTakeOne: (Int) -> Unit,
-    onAddRefill: (Int, Int) -> Unit,
-    onUpdateCompartment: (Int, String, Int, Int, Boolean) -> Unit
-) {
-    var editingComp by remember { mutableStateOf<Compartment?>(null) }
-    val totalRemaining = remember(state.compartments) { state.compartments.sumOf { it.remainingQuantity } }
-    val lowSlots = remember(state.compartments) { state.compartments.count { it.isLowStock } }
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.White),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ForestTeal, RoundedCornerShape(30.dp))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "6-Slot Drug Cabinet",
-                                color = Color.White,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "${state.deviceState.deviceId} · $totalRemaining pills stocked",
-                                color = Color(0xFFC4D3D0),
-                                fontSize = 12.sp
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = WarmGold,
-                            modifier = Modifier.clickable { onOpenAdd() }
-                        ) {
-                            Text(
-                                text = "+ Assign",
-                                color = InkDark,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        // Visual 6-compartment rotary tray indicator
-                        Canvas(modifier = Modifier.size(66.dp)) {
-                            val r = size.minDimension / 2f
-                            drawCircle(color = MutedTeal, radius = r)
-                            for (slot in 0 until 6) {
-                                val angle = -90f + slot * 60f
-                                val rad = Math.toRadians(angle.toDouble())
-                                val cx = center.x + (r * 0.58f * kotlin.math.cos(rad)).toFloat()
-                                val cy = center.y + (r * 0.58f * kotlin.math.sin(rad)).toFloat()
-                                val comp = state.compartments.getOrNull(slot)
-                                drawCircle(
-                                    color = if (comp?.isLowStock == true) Color(0xFFFCA5A5) else WarmGold,
-                                    radius = 7.dp.toPx(),
-                                    center = Offset(cx, cy)
-                                )
-                            }
-                            drawCircle(color = ForestTeal, radius = 9.dp.toPx())
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = if (lowSlots > 0) "$lowSlots compartment(s) need refill" else "All 6 slots well stocked",
-                                color = if (lowSlots > 0) Color(0xFFFCA5A5) else PhoneGreen,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp
-                            )
-                            Text(
-                                text = "Stepper positions selected slot above the drop gate & IR counter verifies dispensed quantity.",
-                                color = Color(0xFFC4D3D0),
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
-
-                // White notch at bottom center matching design motif
-                Canvas(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .width(56.dp)
-                        .height(16.dp)
-                ) {
-                    val p = Path().apply {
-                        moveTo(0f, size.height)
-                        cubicTo(size.width * 0.25f, size.height, size.width * 0.28f, 0f, size.width * 0.5f, 0f)
-                        cubicTo(size.width * 0.72f, 0f, size.width * 0.75f, size.height, size.width, size.height)
-                        close()
-                    }
-                    drawPath(p, color = Color.White)
-                }
-            }
-        }
-
-        itemsIndexed(state.compartments, key = { i, c -> "cab_${c.id}_$i" }) { _, comp ->
-            val denominator = maxOf(comp.initialQuantity, comp.remainingQuantity, 1)
-            val progress = (comp.remainingQuantity.toFloat() / denominator.toFloat()).coerceIn(0f, 1f)
-
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = SoftCard,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                PillArtwork(
-                                    pillForm = comp.pillForm,
-                                    accentColor = Color(comp.colorHex),
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text("Compartment ${comp.id} · ${comp.pillForm}", color = InkMuted, fontSize = 11.sp)
-                                Text(
-                                    text = "${comp.medicineName} (${comp.dosage})",
-                                    color = InkDark,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp
-                                )
-                            }
-                        }
-
-                        IconButton(onClick = { editingComp = comp }) {
-                            Icon(Icons.Rounded.Edit, contentDescription = "Edit compartment", tint = ForestTeal)
-                        }
-                    }
-
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        color = if (comp.isLowStock) Color(0xFFEF4444) else ForestTeal,
-                        trackColor = Color.White,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${comp.remainingQuantity} pills left (limit ${comp.lowStockLimit})",
-                            color = if (comp.isLowStock) Color(0xFFDC2626) else InkDark,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = Color.White,
-                                modifier = Modifier.clickable(enabled = comp.remainingQuantity > 0) {
-                                    onTakeOne(comp.id)
-                                }
-                            ) {
-                                Text(
-                                    text = "Take 1",
-                                    color = ForestTeal,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                )
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = WarmGold,
-                                modifier = Modifier.clickable { onAddRefill(comp.id, 10) }
-                            ) {
-                                Text(
-                                    text = "+10 Refill",
-                                    color = InkDark,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    editingComp?.let { target ->
-        var editName by remember(target.id) { mutableStateOf(target.medicineName) }
-        var editInitial by remember(target.id) { mutableStateOf(target.initialQuantity.toString()) }
-        var editLimit by remember(target.id) { mutableStateOf(target.lowStockLimit.toString()) }
-        var resetStock by remember(target.id) { mutableStateOf(false) }
-
-        AlertDialog(
-            onDismissRequest = { editingComp = null },
-            title = { Text("Edit Compartment ${target.id}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = editName,
-                        onValueChange = { editName = it },
-                        label = { Text("Medicine Name") },
-                        singleLine = true
-                    )
-                    OutlinedTextField(
-                        value = editInitial,
-                        onValueChange = { editInitial = it.filter(Char::isDigit) },
-                        label = { Text("Capacity / Initial Stock") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true
-                    )
-                    OutlinedTextField(
-                        value = editLimit,
-                        onValueChange = { editLimit = it.filter(Char::isDigit) },
-                        label = { Text("Low-Stock Alert Limit") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Reset remaining to initial stock", fontSize = 13.sp)
-                        MediKitIconSwitch(
-                            checked = resetStock,
-                            icon = Icons.Rounded.Refresh,
-                            onCheckedChange = { resetStock = it }
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onUpdateCompartment(
-                            target.id,
-                            editName.ifBlank { target.medicineName },
-                            editInitial.toIntOrNull() ?: target.initialQuantity,
-                            editLimit.toIntOrNull() ?: target.lowStockLimit,
-                            resetStock
-                        )
-                        editingComp = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
-                ) {
-                    Text("Save", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingComp = null }) { Text("Cancel") }
-            }
-        )
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Page 3: Adherence History, Active Schedules & Refills Page
-// -----------------------------------------------------------------------------
-@Composable
-private fun AdherenceHistoryScreen(
-    state: DispenserUiState,
-    onToggleSchedule: (String, Boolean) -> Unit,
-    onDeleteSchedule: (String) -> Unit
-) {
-    var filterTab by remember { mutableStateOf("All") }
-    val filters = listOf("All", "Schedules", "Dispensed", "Refills")
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.White),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // Summary Hero Card
-        item {
-            Surface(
-                shape = RoundedCornerShape(30.dp),
-                color = ForestTeal,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Activity & Adherence",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        StatMiniPill("Doses Log", "${state.dispensingHistory.size}", Modifier.weight(1f))
-                        StatMiniPill("Schedules", "${state.schedules.size}", Modifier.weight(1f))
-                        StatMiniPill("Refills", "${state.refillHistory.size}", Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-
-        // Pill filter strip
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                filters.forEach { tab ->
-                    val selected = tab == filterTab
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (selected) ForestTeal else SoftCard,
-                        modifier = Modifier.clickable { filterTab = tab }
-                    ) {
-                        Text(
-                            text = tab,
-                            color = if (selected) Color.White else InkDark,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        if (filterTab == "All" || filterTab == "Schedules") {
-            item {
-                Text("Active Medicine Schedules", fontWeight = FontWeight.Bold, color = InkDark, fontSize = 16.sp)
-            }
-            itemsIndexed(state.schedules, key = { idx, s -> "act_s_${s.id}_$idx" }) { _, sched ->
-                val comp = state.compartments.getOrNull(sched.compartmentId - 1)
-                val name = comp?.medicineName ?: "Compartment ${sched.compartmentId}"
-                Surface(
-                    shape = RoundedCornerShape(26.dp),
-                    color = SoftCard,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.Schedule, contentDescription = null, tint = ForestTeal)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text("${format12h(sched.time)} · $name", fontWeight = FontWeight.Bold, color = InkDark)
-                                Text(
-                                    text = "Slot ${sched.compartmentId} · ${sched.tabletsPerDose} pill(s) · ${sched.activeDays.joinToString()}",
-                                    fontSize = 11.sp,
-                                    color = InkMuted
-                                )
-                            }
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            MediKitIconSwitch(
-                                checked = sched.enabled,
-                                icon = Icons.Rounded.Notifications,
-                                onCheckedChange = { onToggleSchedule(sched.id, it) }
-                            )
-                            IconButton(onClick = { onDeleteSchedule(sched.id) }) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = InkMuted)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (filterTab == "All" || filterTab == "Dispensed") {
-            item {
-                Text("IR-Verified Dispensing History", fontWeight = FontWeight.Bold, color = InkDark, fontSize = 16.sp)
-            }
-            if (state.dispensingHistory.isEmpty()) {
-                item {
-                    Surface(shape = RoundedCornerShape(24.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "No doses logged yet. Tap ✓ on any Dashboard pill card or 'Take 1' in Cabinet.",
-                            color = InkMuted,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
-            } else {
-                itemsIndexed(state.dispensingHistory, key = { idx, ev -> "ev_${ev.id}_$idx" }) { _, ev ->
-                    Surface(
-                        shape = RoundedCornerShape(26.dp),
-                        color = SoftCard,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(WarmGold),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.Check, contentDescription = null, tint = InkDark)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("C${ev.compartmentId}: ${ev.medicineName}", fontWeight = FontWeight.Bold, color = InkDark)
-                                Text(
-                                    text = "Verified ${ev.detectedQuantity}/${ev.scheduledQuantity} pill(s) · ${formatTimestamp(ev.timestamp)}",
-                                    fontSize = 12.sp,
-                                    color = InkMuted
-                                )
-                            }
-                            Text(ev.status.uppercase(Locale.US), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ForestTeal)
-                        }
-                    }
-                }
-            }
-        }
-
-        if (filterTab == "All" || filterTab == "Refills") {
-            item {
-                Text("Refill Log", fontWeight = FontWeight.Bold, color = InkDark, fontSize = 16.sp)
-            }
-            itemsIndexed(state.refillHistory, key = { idx, rf -> "rf_${rf.id}_$idx" }) { _, rf ->
-                Surface(
-                    shape = RoundedCornerShape(26.dp),
-                    color = WarmGold.copy(alpha = 0.22f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(Color.White),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, tint = ForestTeal)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text("Refill Slot ${rf.compartmentId} (${rf.medicineName}): +${rf.quantityAdded} pills", fontWeight = FontWeight.Bold, color = InkDark)
-                            Text(formatTimestamp(rf.timestamp), fontSize = 12.sp, color = InkMuted)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatMiniPill(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MutedTeal,
-        modifier = modifier
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
-        ) {
-            Text(value, color = WarmGold, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            Text(label, color = Color(0xFFD5E2E0), fontSize = 11.sp)
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Page 4: Settings (Matches MediKit Design Language + API Key Management)
+// Screen 4 (Settings Tab): Exact Original Hero Header + API Key Management +
+//                          3 Medicines + Hardware Telemetry & RTC Link
 // -----------------------------------------------------------------------------
 @Composable
 private fun SettingsHardwareScreen(
     state: DispenserUiState,
     onSignOut: () -> Unit,
-    onRegenerateApiKey: () -> Unit,
     onCopyApiKey: () -> Unit,
-    onPairDevice: (String, String) -> Unit,
-    onUpdatePreferences: (Boolean, Boolean, Boolean) -> Unit,
-    onOpenCabinet: () -> Unit
+    onRegenerateApiKey: () -> Unit,
+    onSaveMedicine: (Int, String, String, Int) -> Unit,
+    onUpdateDeviceId: (String) -> Unit,
+    onSyncRtcClock: () -> Unit
 ) {
+    var editingMedicine by remember { mutableStateOf<MedicineSlotGroup?>(null) }
+    var deviceIdInput by remember(state.deviceId) { mutableStateOf(state.deviceId) }
     var showRawApiKey by remember { mutableStateOf(false) }
     var showRegenerateConfirm by remember { mutableStateOf(false) }
-    var showHardwareGuide by remember { mutableStateOf(false) }
-    var editDeviceId by remember(state.deviceState.deviceId) {
-        mutableStateOf(state.deviceState.deviceId.ifBlank { "MEDI_001" })
-    }
-    var editDeviceSecret by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
+    val online = state.deviceStatus.isOnline
 
     LazyColumn(
         modifier = Modifier
@@ -2620,7 +2402,7 @@ private fun SettingsHardwareScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Forest-Teal User Profile Hero Header Card with White Circular Cutout
+        // 1. Exact Original Forest-Teal User Profile Hero Header Card with White Circular Cutout
         item {
             Box(
                 modifier = Modifier
@@ -2638,7 +2420,7 @@ private fun SettingsHardwareScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             Box(
                                 modifier = Modifier
                                     .size(56.dp)
@@ -2675,7 +2457,7 @@ private fun SettingsHardwareScreen(
                             ) {
                                 Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = InkDark, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Sign Out", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text("Log Out", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             }
                         }
                     }
@@ -2683,19 +2465,15 @@ private fun SettingsHardwareScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(shape = RoundedCornerShape(12.dp), color = MutedTeal) {
                             Text(
-                                text = "UID: ${state.userId.take(10)}...",
+                                text = "Device: ${state.deviceId}",
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MutedTeal,
-                            modifier = Modifier.clickable { onOpenCabinet() }
-                        ) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = MutedTeal) {
                             Text(
-                                text = "6-Slot Dispenser",
+                                text = "12 Slots · 3 Meds × 4",
                                 color = WarmGold,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2722,7 +2500,7 @@ private fun SettingsHardwareScreen(
             }
         }
 
-        // 2. API Key Management Section (Masked, Show/Hide, Copy, Status, Created Date, Regenerate)
+        // 2. Exact Original API Key Management Section (Hardware-to-App Telemetry Link)
         item {
             Surface(
                 shape = RoundedCornerShape(28.dp),
@@ -2746,12 +2524,26 @@ private fun SettingsHardwareScreen(
                                     .background(ForestTeal),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Key, contentDescription = null, tint = WarmGold, modifier = Modifier.size(20.dp))
+                                Icon(
+                                    Icons.Rounded.Key,
+                                    contentDescription = null,
+                                    tint = WarmGold,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                             Spacer(Modifier.width(10.dp))
                             Column {
-                                Text("API Key Management", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                Text("Created ${formatEpochMs(state.apiKeyCreatedAt)}", color = InkMuted, fontSize = 11.sp)
+                                Text(
+                                    text = "API Key Management",
+                                    color = InkDark,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                                Text(
+                                    text = "Created ${formatTimestampMs(state.apiKeyCreatedAt)}",
+                                    color = InkMuted,
+                                    fontSize = 11.sp
+                                )
                             }
                         }
 
@@ -2770,7 +2562,14 @@ private fun SettingsHardwareScreen(
                         }
                     }
 
-                    // Key pill display with Show/Hide toggle
+                    Text(
+                        text = "Paste this permanent key into USER_API_KEY in SmartMedicineDispenser/config.h (or Serial: APIKEY <key>) to stream live telemetry & RTC alarms between hardware and app.",
+                        color = InkMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+
+                    // Masked Key Pill with Show / Hide Toggle
                     Surface(
                         shape = RoundedCornerShape(22.dp),
                         color = Color.White,
@@ -2842,51 +2641,7 @@ private fun SettingsHardwareScreen(
             }
         }
 
-        // 3. Dispenser & Notification Preferences (Matching Notification Switch Aesthetic)
-        item {
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = SoftCard,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("Alerts & Dispenser Controls", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-
-                    SettingsToggleRow(
-                        icon = Icons.Rounded.NotificationsActive,
-                        title = "Low-Stock Push Alerts",
-                        subtitle = "Notify when pills fall below limit",
-                        checked = state.lowStockAlertsEnabled,
-                        onCheckedChange = {
-                            onUpdatePreferences(it, state.buzzerEnabled, state.autoSyncEnabled)
-                        }
-                    )
-                    SettingsToggleRow(
-                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
-                        title = "Buzzer & LCD Reminder",
-                        subtitle = "Sound chime on ESP8266 at dose time",
-                        checked = state.buzzerEnabled,
-                        onCheckedChange = {
-                            onUpdatePreferences(state.lowStockAlertsEnabled, it, state.autoSyncEnabled)
-                        }
-                    )
-                    SettingsToggleRow(
-                        icon = Icons.Rounded.Sync,
-                        title = "Realtime Firebase Sync",
-                        subtitle = "Mirror live telemetry & refills automatically",
-                        checked = state.autoSyncEnabled,
-                        onCheckedChange = {
-                            onUpdatePreferences(state.lowStockAlertsEnabled, state.buzzerEnabled, it)
-                        }
-                    )
-                }
-            }
-        }
-
-        // 4. Separate Hardware Device Credentials & Setup Info
+        // 3. Registered Medicines (3 Medicines × 4 Physical Slots Each)
         item {
             Surface(
                 shape = RoundedCornerShape(28.dp),
@@ -2896,6 +2651,103 @@ private fun SettingsHardwareScreen(
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "My 3 Medicines (4 Slots Each)",
+                        color = InkDark,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Text(
+                        text = "Set medicine names and loaded slot counts (1 pill per slot on your 12-slot wheel).",
+                        color = InkMuted,
+                        fontSize = 12.sp
+                    )
+
+                    state.medicines.forEach { med ->
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.White,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Slots ${med.startSlot}–${med.endSlot} · ${med.displayName}",
+                                        color = InkDark,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = "${med.remainingQty}/4 loaded · ${med.givenQty} given",
+                                        color = if (med.isLowStock) StatusRed else ForestTeal,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    IconButton(onClick = { editingMedicine = med }) {
+                                        Icon(Icons.Rounded.Edit, contentDescription = "Edit ${med.displayName}", tint = ForestTeal)
+                                    }
+                                    if (med.remainingQty < 4) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = WarmGold,
+                                            modifier = Modifier.clickable {
+                                                onSaveMedicine(med.id, med.displayName, med.dosage, 4)
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "Load 4",
+                                                color = InkDark,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            state.medicines.forEach { med ->
+                                onSaveMedicine(med.id, med.displayName, med.dosage, 4)
+                            }
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Load All 12 Wheel Slots", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 3. Dispenser Link & DS3231 RTC Status Card
+        item {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = SoftCard,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2907,52 +2759,80 @@ private fun SettingsHardwareScreen(
                                 modifier = Modifier
                                     .size(42.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White),
+                                    .background(ForestTeal),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Memory, contentDescription = null, tint = ForestTeal)
+                                Icon(Icons.Rounded.Router, contentDescription = null, tint = WarmGold, modifier = Modifier.size(20.dp))
                             }
                             Spacer(Modifier.width(10.dp))
                             Column {
-                                Text("ESP8266 Hardware Pairing", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                Text("Isolated device credentials", color = InkMuted, fontSize = 11.sp)
+                                Text("Hardware & RTC Link", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                Text(
+                                    text = if (online && state.deviceStatus.rtcTime.isNotBlank())
+                                        "RTC: ${state.deviceStatus.rtcTime}"
+                                    else "Offline · Local alarms active",
+                                    color = InkMuted,
+                                    fontSize = 11.sp
+                                )
                             }
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (state.deviceState.isOnline) Color(0xFFD1FAE5) else Color.White
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (online) StatusGreenBg else StatusRedBg
                         ) {
                             Text(
-                                text = if (state.deviceState.isOnline) "ONLINE" else "READY",
-                                color = ForestTeal,
+                                text = if (online) "ONLINE" else "OFFLINE",
+                                color = if (online) StatusGreen else StatusRed,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
                     }
 
-                    TextField(
-                        value = editDeviceId,
-                        onValueChange = { editDeviceId = it },
-                        label = { Text("Device ID (e.g. MEDI_001)") },
+                    // Live Telemetry Readout received from ESP8266 via API Key
+                    Surface(
                         shape = RoundedCornerShape(20.dp),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.White,
-                            unfocusedContainerColor = Color.White,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
+                        color = Color.White,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Live Hardware Telemetry",
+                                color = ForestTeal,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "Wheel Position: Slot ${state.deviceStatus.currentSlot}/12  ·  State: ${state.deviceStatus.dispensingState}",
+                                color = InkDark,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "ESP EEPROM Alarms: ${state.deviceStatus.syncedAlarmCount} saved" +
+                                    if (state.deviceStatus.wifiRssi != 0) "  ·  Wi-Fi: ${state.deviceStatus.wifiRssi} dBm" else "",
+                                color = InkMuted,
+                                fontSize = 11.sp
+                            )
+                            if (state.deviceStatus.pendingOfflineEvents > 0) {
+                                Text(
+                                    text = "Pending offline drop logs uploading: ${state.deviceStatus.pendingOfflineEvents}",
+                                    color = StatusRed,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
 
                     TextField(
-                        value = editDeviceSecret,
-                        onValueChange = { editDeviceSecret = it },
-                        label = { Text("Device Secret") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        value = deviceIdInput,
+                        onValueChange = { deviceIdInput = it },
+                        label = { Text("Dispenser Device ID") },
                         shape = RoundedCornerShape(20.dp),
                         colors = TextFieldDefaults.colors(
                             focusedContainerColor = Color.White,
@@ -2960,8 +2840,8 @@ private fun SettingsHardwareScreen(
                             focusedIndicatorColor = Color.Transparent,
                             unfocusedIndicatorColor = Color.Transparent
                         ),
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     Row(
@@ -2969,32 +2849,57 @@ private fun SettingsHardwareScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
-                            onClick = {
-                                if (editDeviceId.isNotBlank() && editDeviceSecret.isNotBlank()) {
-                                    onPairDevice(editDeviceId, editDeviceSecret)
-                                    editDeviceSecret = ""
-                                }
-                            },
-                            enabled = editDeviceId.isNotBlank() && editDeviceSecret.isNotBlank(),
-                            colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
+                            onClick = { onUpdateDeviceId(deviceIdInput) },
                             shape = RoundedCornerShape(20.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = WarmGold, contentColor = InkDark),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Save Device", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("Save Device ID", fontWeight = FontWeight.Bold)
                         }
 
                         OutlinedButton(
-                            onClick = { showHardwareGuide = true },
-                            shape = RoundedCornerShape(20.dp)
+                            onClick = onSyncRtcClock,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Rounded.Info, contentDescription = null, tint = ForestTeal, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, tint = ForestTeal, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Setup Guide", color = ForestTeal)
+                            Text("Sync RTC", color = ForestTeal, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
         }
+
+        // 4. Exact Original Full-Width Log Out Button
+        item {
+            Button(
+                onClick = onSignOut,
+                shape = RoundedCornerShape(26.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = StatusRedBg,
+                    contentColor = Color(0xFFB91C1C)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Log Out", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
+        }
+    }
+
+    editingMedicine?.let { target ->
+        EditMedicineDialog(
+            medicine = target,
+            onDismiss = { editingMedicine = null },
+            onSave = { name, dosage, loadedQty ->
+                onSaveMedicine(target.id, name, dosage, loadedQty)
+                editingMedicine = null
+            }
+        )
     }
 
     if (showRegenerateConfirm) {
@@ -3003,7 +2908,7 @@ private fun SettingsHardwareScreen(
             title = { Text("Regenerate API Key?") },
             text = {
                 Text(
-                    "Regenerating your API key will immediately revoke the current key (${maskApiKey(state.apiKey)}). Update any hardware/client using the previous key."
+                    "Regenerating your API key will migrate your dispenser data to a new key and revoke ${maskApiKey(state.apiKey)}. Update USER_API_KEY in SmartMedicineDispenser/config.h or via Serial (APIKEY <new_key>)."
                 )
             },
             confirmButton = {
@@ -3025,66 +2930,89 @@ private fun SettingsHardwareScreen(
             }
         )
     }
-
-    if (showHardwareGuide) {
-        AlertDialog(
-            onDismissRequest = { showHardwareGuide = false },
-            title = { Text("ESP8266 & Firebase Sync") },
-            text = {
-                Text(
-                    "• Firebase RTDB: users/${state.userId}/apiKey & device\n" +
-                        "• Firestore: compartments, schedules, dispensingHistory & refillHistory\n" +
-                        "• Hardware Pinout: Stepper D5/D6, Servo D7, IR Sensor D4, RTC D1/D2, Buzzer D0.\n\n" +
-                        "Your personal API key stays separated from the ESP8266 Device Secret."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showHardwareGuide = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
-                ) {
-                    Text("Got it", color = Color.White)
-                }
-            }
-        )
-    }
 }
 
 @Composable
-private fun SettingsToggleRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+private fun EditMedicineDialog(
+    medicine: MedicineSlotGroup,
+    onDismiss: () -> Unit,
+    onSave: (String, String, Int) -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color.White),
-                contentAlignment = Alignment.Center
+    var name by remember(medicine.id) { mutableStateOf(medicine.displayName) }
+    var dosage by remember(medicine.id) { mutableStateOf(medicine.dosage) }
+    var loadedQty by remember(medicine.id) { mutableIntStateOf(medicine.remainingQty.coerceIn(0, 4)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Medicine ${medicine.id} · Slots ${medicine.startSlot}–${medicine.endSlot}",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Medicine Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = dosage,
+                    onValueChange = { dosage = it },
+                    label = { Text("Dosage (e.g. 500mg)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Loaded Slots (0–4)", fontWeight = FontWeight.SemiBold, color = InkDark)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(SoftCard)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            "-",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            modifier = Modifier
+                                .clickable { if (loadedQty > 0) loadedQty-- }
+                                .padding(horizontal = 10.dp)
+                        )
+                        Text("$loadedQty / 4", fontWeight = FontWeight.Bold, color = ForestTeal)
+                        Text(
+                            "+",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            modifier = Modifier
+                                .clickable { if (loadedQty < 4) loadedQty++ }
+                                .padding(horizontal = 10.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(name, dosage, loadedQty) },
+                enabled = name.trim().isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
             ) {
-                Icon(icon, contentDescription = null, tint = ForestTeal, modifier = Modifier.size(20.dp))
+                Text("Save", color = Color.White)
             }
-            Spacer(Modifier.width(12.dp))
-            Column {
-                Text(title, color = InkDark, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                Text(subtitle, color = InkMuted, fontSize = 11.sp)
-            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
-        MediKitIconSwitch(
-            checked = checked,
-            icon = icon,
-            onCheckedChange = onCheckedChange
-        )
-    }
+    )
 }
 
 @Composable
@@ -3120,37 +3048,29 @@ private fun MediKitIconSwitch(
     }
 }
 
-private fun maskApiKey(key: String): String {
-    if (key.length <= 8) return "••••••••"
-    val prefix = if (key.startsWith("SMD-")) "SMD-" else key.take(4)
-    val tail = key.takeLast(4)
-    return "$prefix••••••••••••$tail"
-}
-
-private fun formatEpochMs(epochMs: Long): String {
-    if (epochMs <= 0L) return "Just now"
-    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
-}
-
-private fun buildWeekDates(): List<Pair<String, String>> {
+private fun buildWeekDates(): List<Triple<String, String, String>> {
     val cal = Calendar.getInstance()
     cal.add(Calendar.DAY_OF_MONTH, -1)
     val dayFmt = SimpleDateFormat("dd", Locale.getDefault())
     val wkFmt = SimpleDateFormat("EEE", Locale.getDefault())
+    val ymdFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     return (0 until 7).map {
-        val d = dayFmt.format(cal.time)
-        val w = wkFmt.format(cal.time)
+        val triple = Triple(dayFmt.format(cal.time), wkFmt.format(cal.time), ymdFmt.format(cal.time))
         cal.add(Calendar.DAY_OF_MONTH, 1)
-        d to w
+        triple
     }
 }
 
-private fun isValidHhMm(value: String): Boolean {
-    val parts = value.trim().split(":")
-    if (parts.size != 2) return false
-    val h = parts[0].toIntOrNull() ?: return false
-    val m = parts[1].toIntOrNull() ?: return false
-    return h in 0..23 && m in 0..59
+private fun buildNextSevenDates(): List<Triple<String, String, String>> {
+    val cal = Calendar.getInstance()
+    val dayFmt = SimpleDateFormat("dd", Locale.getDefault())
+    val wkFmt = SimpleDateFormat("EEE", Locale.getDefault())
+    val ymdFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    return (0 until 7).map {
+        val triple = Triple(dayFmt.format(cal.time), wkFmt.format(cal.time), ymdFmt.format(cal.time))
+        cal.add(Calendar.DAY_OF_MONTH, 1)
+        triple
+    }
 }
 
 private fun format12h(hhMm: String): String {
@@ -3166,7 +3086,14 @@ private fun format12h(hhMm: String): String {
     return String.format(Locale.US, "%02d:%02d %s", h12, m, amPm)
 }
 
-private fun formatTimestamp(ts: Timestamp?): String {
-    if (ts == null) return "Just now"
-    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(ts.toDate())
+private fun maskApiKey(key: String): String {
+    if (key.length <= 8) return "••••••••"
+    val prefix = if (key.startsWith("SMD-")) "SMD-" else key.take(4)
+    val tail = key.takeLast(4)
+    return "$prefix••••••••••••$tail"
+}
+
+private fun formatTimestampMs(tsMs: Long): String {
+    if (tsMs <= 0L) return "Just now"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(tsMs))
 }

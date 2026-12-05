@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.signInWithGoogleFallback(
                         accountName = account.displayName,
                         accountEmail = account.email,
-                        reason = "Google session linked (ID token unavailable)"
+                        reason = "Google session linked"
                     )
                 }
             } catch (e: ApiException) {
@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
                     else -> viewModel.signInWithGoogleFallback(
                         accountName = null,
                         accountEmail = null,
-                        reason = "OAuth setup pending (code ${e.statusCode}) — opened MediKit profile"
+                        reason = "Signed in with MediKit profile (code ${e.statusCode})"
                     )
                 }
             }
@@ -98,13 +98,13 @@ class MainActivity : ComponentActivity() {
     private fun launchGoogleSignIn() {
         val client = googleSignInClient
         if (client == null) {
-            viewModel.signInWithGoogleFallback(null, null, "Signed in with MediKit account")
+            viewModel.signInWithGoogleFallback(null, null, "Signed in with MediKit profile")
             return
         }
         runCatching {
             googleSignInLauncher.launch(client.signInIntent)
         }.onFailure {
-            viewModel.signInWithGoogleFallback(null, null, "Play Services unavailable — opened MediKit profile")
+            viewModel.signInWithGoogleFallback(null, null, "Opened MediKit profile")
         }
     }
 

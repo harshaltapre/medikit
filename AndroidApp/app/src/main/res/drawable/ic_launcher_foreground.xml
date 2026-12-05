@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Inner container shadow -->
+    <path
+        android:fillColor="#122D2A"
+        android:pathData="M45,31 L65,31 Q79,31 79,45 L79,65 Q79,79 65,79 L45,79 Q31,79 31,65 L31,45 Q31,31 45,31 Z" />
+
+    <!-- Inner rounded MediKit cabinet card -->
+    <path
+        android:fillColor="#1D4742"
+        android:strokeColor="#234E49"
+        android:strokeWidth="1.5"
+        android:pathData="M44,29 L64,29 Q78,29 78,43 L78,63 Q78,77 64,77 L44,77 Q30,77 30,63 L30,43 Q30,29 44,29 Z" />
+
+    <!-- Tilted two-tone MediKit Capsule -->
+    <group
+        android:pivotX="53"
+        android:pivotY="51"
+        android:rotation="-38">
+        <!-- Warm Gold upper capsule cap -->
+        <path
+            android:fillColor="#EBB864"
+            android:pathData="M53,34 A8,8 0 0,1 61,42 L61,51 L45,51 L45,42 A8,8 0 0,1 53,34 Z" />
+
+        <!-- Crisp White lower capsule body -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M45,51 L61,51 L61,60 A8,8 0 0,1 45,60 Z" />
+
+        <!-- Capsule center seam -->
+        <path
+            android:strokeColor="#D8E2E0"
+            android:strokeWidth="1"
+            android:pathData="M45,51 L61,51" />
+
+        <!-- Glossy left highlight streak -->
+        <path
+            android:strokeColor="#FFF6E3"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:pathData="M48.5,40 L48.5,47.5" />
+    </group>
+
+    <!-- Top-right Medical Cross (+) badge -->
+    <path
+        android:fillColor="#EBB864"
+        android:strokeColor="#173B37"
+        android:strokeWidth="1.5"
+        android:pathData="M71,28 A8,8 0 1,0 71,44 A8,8 0 1,0 71,28 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M67.2,34.8 L74.8,34.8 L74.8,37.2 L67.2,37.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M69.8,32.2 L72.2,32.2 L72.2,39.8 L69.8,39.8 Z" />
+
+    <!-- 3 mini pill indicator dots (3 medicine containers) -->
+    <path
+        android:fillColor="#EBB864"
+        android:pathData="M44,67.7 A2.3,2.3 0 1,0 44,72.3 A2.3,2.3 0 1,0 44,67.7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,67.7 A2.3,2.3 0 1,0 54,72.3 A2.3,2.3 0 1,0 54,67.7 Z" />
+    <path
+        android:fillColor="#8AA8A4"
+        android:pathData="M64,67.7 A2.3,2.3 0 1,0 64,72.3 A2.3,2.3 0 1,0 64,67.7 Z" />
+</vector>

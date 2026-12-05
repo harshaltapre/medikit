@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome MediKit Capsule -->
+    <group
+        android:pivotX="53"
+        android:pivotY="51"
+        android:rotation="-38">
+        <!-- Solid upper half -->
+        <path
+            android:fillColor="#000000"
+            android:pathData="M53,34 A8,8 0 0,1 61,42 L61,51 L45,51 L45,42 A8,8 0 0,1 53,34 Z" />
+        <!-- Outlined lower half -->
+        <path
+            android:strokeColor="#000000"
+            android:strokeWidth="2.4"
+            android:pathData="M45,51 L61,51 L61,60 A8,8 0 0,1 45,60 Z" />
+    </group>
+
+    <!-- Monochrome Medical Cross (+) -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M67,34.5 L75,34.5 L75,37.5 L67,37.5 Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M69.5,32 L72.5,32 L72.5,40 L69.5,40 Z" />
+
+    <!-- 3 Container indicator dots -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M44,67.7 A2.3,2.3 0 1,0 44,72.3 A2.3,2.3 0 1,0 44,67.7 Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M54,67.7 A2.3,2.3 0 1,0 54,72.3 A2.3,2.3 0 1,0 54,67.7 Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M64,67.7 A2.3,2.3 0 1,0 64,72.3 A2.3,2.3 0 1,0 64,67.7 Z" />
+</vector>

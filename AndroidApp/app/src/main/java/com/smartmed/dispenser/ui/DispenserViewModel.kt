@@ -1,20 +1,26 @@
 package com.smartmed.dispenser.ui
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.google.firebase.Timestamp
 import com.smartmed.dispenser.data.FirebaseRepository
-import com.smartmed.dispenser.model.Compartment
-import com.smartmed.dispenser.model.DeviceState
+import com.smartmed.dispenser.model.DeviceStatus
+import com.smartmed.dispenser.model.DispenserAnalytics
 import com.smartmed.dispenser.model.DispensingEvent
-import com.smartmed.dispenser.model.MedicineSchedule
-import com.smartmed.dispenser.model.RefillEvent
+import com.smartmed.dispenser.model.MedicineAlarm
+import com.smartmed.dispenser.model.MedicineSlotGroup
+import com.smartmed.dispenser.notifications.AlarmScheduler
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 data class DispenserUiState(
@@ -24,138 +30,199 @@ data class DispenserUiState(
     val userEmail: String = "",
     val apiKey: String = "",
     val apiKeyStatus: String = "active",
-    val apiKeyCreatedAt: Long = System.currentTimeMillis(),
-    val pairedDeviceId: String = "MEDI_001",
-    val deviceState: DeviceState = DeviceState(deviceId = "MEDI_001"),
-    val compartments: List<Compartment> = (1..3).map {
-        val defaultMeds = listOf(
-            Triple("Probiotic", "250mg", 0xFFE8B968L),
-            Triple("Loratadine", "10mg", 0xFFF2C5C5L),
-            Triple("Vitamin D3", "1000IU", 0xFFC5B9F2L)
-        )
-        val (name, dose, color) = defaultMeds[it - 1]
-        Compartment(
-            id = it,
-            medicineName = name,
-            dosage = dose,
-            pillForm = if (it % 2 == 1) "Capsules" else "Tablets",
-            colorHex = color,
-            initialQuantity = 5,
-            remainingQuantity = 5,
-            lowStockLimit = 1
-        )
-    },
-    val schedules: List<MedicineSchedule> = listOf(
-        MedicineSchedule("default-1", 1, "09:00", 1, true, listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"), "Capsules", 0xFFE8B968L),
-        MedicineSchedule("default-2", 2, "16:00", 1, true, listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"), "Tablets", 0xFFF2C5C5L),
-        MedicineSchedule("default-3", 3, "21:00", 1, true, listOf("Mon", "Wed", "Fri"), "Capsules", 0xFFC5B9F2L)
+    val apiKeyCreatedAt: Long = 0L,
+    val deviceId: String = FirebaseRepository.DEFAULT_DEVICE_ID,
+    val deviceStatus: DeviceStatus = DeviceStatus(),
+    val alarmsRevision: Long = 0L,
+    val medicines: List<MedicineSlotGroup> = listOf(
+        FirebaseRepository.defaultMedicine(1),
+        FirebaseRepository.defaultMedicine(2),
+        FirebaseRepository.defaultMedicine(3)
     ),
-    val dispensingHistory: List<DispensingEvent> = emptyList(),
-    val refillHistory: List<RefillEvent> = emptyList(),
-    val lowStockAlertsEnabled: Boolean = true,
-    val buzzerEnabled: Boolean = true,
-    val autoSyncEnabled: Boolean = true,
+    val alarms: List<MedicineAlarm> = emptyList(),
+    val history: List<DispensingEvent> = emptyList(),
+    val analytics: DispenserAnalytics = DispenserAnalytics(),
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null
-)
+) {
+    /**
+     * True when the ESP8266 has confirmed receipt of the latest alarm revision in EEPROM.
+     */
+    val isEspAlarmSynced: Boolean
+        get() = alarmsRevision > 0L && deviceStatus.syncedRevision >= alarmsRevision
+}
 
 class DispenserViewModel(
-    private val repository: FirebaseRepository = FirebaseRepository()
-) : ViewModel() {
+    application: Application
+) : AndroidViewModel(application) {
 
+    private val repository = FirebaseRepository()
     private val _uiState = MutableStateFlow(DispenserUiState())
     val uiState: StateFlow<DispenserUiState> = _uiState.asStateFlow()
 
-    private var deviceCollectorsJob: Job? = null
-    private var hasLocalFallback: Boolean = false
+    private var deviceObserversJob: Job? = null
+    private var heartbeatWatchdogJob: Job? = null
     private var manualFallbackSignedIn: Boolean = false
+    private var wasHardwareOnline: Boolean = false
+    private var offlineNotifiedForSession: Boolean = false
 
     init {
         viewModelScope.launch {
             repository.observeAuthUser().collect { user ->
                 if (user == null) {
                     if (!manualFallbackSignedIn) {
-                        deviceCollectorsJob?.cancel()
+                        stopObservers()
                         _uiState.value = DispenserUiState(isSignedIn = false)
                     }
                 } else {
                     manualFallbackSignedIn = false
-                    deviceCollectorsJob?.cancel()
-                    _uiState.update { it.copy(isSignedIn = true, userId = user.uid, isLoading = true) }
-                    runCatching { repository.ensurePermanentApiKey(user) }
-                        .onSuccess { profile ->
-                            _uiState.update {
-                                it.copy(
-                                    userId = profile.uid,
-                                    userName = profile.name,
-                                    userEmail = profile.email,
-                                    apiKey = profile.apiKey,
-                                    apiKeyStatus = profile.apiKeyStatus,
-                                    apiKeyCreatedAt = profile.apiKeyCreatedAt,
-                                    errorMessage = null
-                                )
-                            }
-                            loadPairedDevice(profile.uid)
+                    _uiState.update {
+                        it.copy(
+                            isSignedIn = true,
+                            userId = user.uid,
+                            userName = user.displayName.orEmpty(),
+                            userEmail = user.email.orEmpty(),
+                            isLoading = true
+                        )
+                    }
+                    val profile = runCatching { repository.ensurePermanentApiKey(user) }.getOrNull()
+                    if (profile != null) {
+                        _uiState.update {
+                            it.copy(
+                                userName = profile.name,
+                                userEmail = profile.email,
+                                apiKey = profile.apiKey,
+                                apiKeyStatus = profile.apiKeyStatus,
+                                apiKeyCreatedAt = profile.apiKeyCreatedAt
+                            )
                         }
-                        .onFailure {
-                            loadPairedDevice(user.uid)
-                        }
+                        loadLinkedDevice(profile.uid, profile.apiKey)
+                    } else {
+                        loadLinkedDevice(user.uid, _uiState.value.apiKey)
+                    }
                 }
             }
         }
     }
 
-    private suspend fun loadPairedDevice(userId: String) {
-        val fetchedId = runCatching { repository.fetchPairedDeviceId(userId) }.getOrNull()
-        val effectiveId = fetchedId ?: "MEDI_001"
+    private fun stopObservers() {
+        deviceObserversJob?.cancel()
+        heartbeatWatchdogJob?.cancel()
+    }
+
+    private suspend fun loadLinkedDevice(userId: String, apiKey: String) {
+        val devId = repository.fetchLinkedDeviceId(userId)
+        repository.ensureDefaultDeviceNodes(apiKey, devId)
+        repository.pushPhoneTimeForRtcSync(apiKey, devId)
         _uiState.update {
             it.copy(
-                pairedDeviceId = effectiveId,
-                deviceState = it.deviceState.copy(deviceId = effectiveId),
+                deviceId = devId,
+                deviceStatus = it.deviceStatus.copy(deviceId = devId),
                 isLoading = false,
                 errorMessage = null
             )
         }
-        startDeviceObservers(userId, effectiveId)
+        startDeviceObservers(apiKey, devId)
     }
 
-    private fun startDeviceObservers(userId: String, deviceId: String) {
-        deviceCollectorsJob?.cancel()
-        deviceCollectorsJob = viewModelScope.launch {
-            launch { repository.syncFcmToken(userId, deviceId) }
+    private fun startDeviceObservers(apiKey: String, deviceId: String) {
+        stopObservers()
+        wasHardwareOnline = false
+        offlineNotifiedForSession = false
+
+        deviceObserversJob = viewModelScope.launch {
+            launch { repository.syncFcmToken(apiKey, deviceId) }
+
             launch {
-                repository.observeDeviceState(userId, deviceId).collect { ds ->
-                    _uiState.update { it.copy(deviceState = ds) }
+                repository.observeDeviceStatus(apiKey, deviceId).collect { status ->
+                    val onlineNow = status.isOnline
+                    if (onlineNow) {
+                        wasHardwareOnline = true
+                        offlineNotifiedForSession = false
+                    } else if (wasHardwareOnline && !offlineNotifiedForSession) {
+                        offlineNotifiedForSession = true
+                        AlarmScheduler.notifyDispenserOffline(getApplication(), deviceId)
+                    }
+                    _uiState.update { it.copy(deviceStatus = status) }
                 }
             }
+
             launch {
-                repository.observeCompartments(userId, deviceId).collect { list ->
-                    _uiState.update { it.copy(compartments = list) }
+                repository.observeAlarmsRevision(apiKey, deviceId).collect { rev ->
+                    _uiState.update { it.copy(alarmsRevision = rev) }
                 }
             }
+
             launch {
-                repository.observeSchedules(userId, deviceId).collect { list ->
-                    if (list.isNotEmpty() || !hasLocalFallback) {
-                        _uiState.update { it.copy(schedules = list) }
+                repository.observeMedicines(apiKey, deviceId).collect { meds ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            medicines = meds,
+                            analytics = computeAnalytics(meds, cur.history)
+                        )
                     }
                 }
             }
+
             launch {
-                repository.observeDispensingHistory(userId, deviceId).collect { list ->
-                    if (list.isNotEmpty() || !hasLocalFallback) {
-                        _uiState.update { it.copy(dispensingHistory = list) }
-                    }
+                repository.observeAlarms(apiKey, deviceId).collect { alarmList ->
+                    AlarmScheduler.syncAlarms(getApplication(), alarmList)
+                    _uiState.update { it.copy(alarms = alarmList) }
                 }
             }
+
             launch {
-                repository.observeRefillHistory(userId, deviceId).collect { list ->
-                    if (list.isNotEmpty() || !hasLocalFallback) {
-                        _uiState.update { it.copy(refillHistory = list) }
+                repository.observeHistory(apiKey, deviceId).collect { events ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            history = events,
+                            analytics = computeAnalytics(cur.medicines, events)
+                        )
                     }
                 }
             }
         }
+
+        // Periodic heartbeat watchdog so a silent Wi-Fi drop on ESP8266 alerts the user promptly
+        heartbeatWatchdogJob = viewModelScope.launch {
+            while (isActive) {
+                delay(30_000L)
+                val status = _uiState.value.deviceStatus
+                if (wasHardwareOnline && !status.isOnline && !offlineNotifiedForSession) {
+                    offlineNotifiedForSession = true
+                    AlarmScheduler.notifyDispenserOffline(getApplication(), deviceId)
+                    _uiState.update {
+                        it.copy(
+                            deviceStatus = status.copy(onlineFlag = false),
+                            statusMessage = "Dispenser offline — ESP8266 RTC & phone alarms remain active"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun computeAnalytics(
+        medicines: List<MedicineSlotGroup>,
+        history: List<DispensingEvent>
+    ): DispenserAnalytics {
+        val totalRemaining = medicines.sumOf { it.remainingQty.coerceIn(0, 4) }
+        val totalGivenFromMeds = medicines.sumOf { it.givenQty.coerceAtLeast(0) }
+        val totalGivenFromHistory = history.sumOf { it.dispensedQty.coerceAtLeast(0) }
+        val totalGiven = maxOf(totalGivenFromMeds, totalGivenFromHistory)
+        val completed = history.count {
+            it.status.equals("completed", ignoreCase = true) ||
+                it.status.equals("partial", ignoreCase = true)
+        }
+        val failed = history.count { it.status.equals("failed", ignoreCase = true) }
+        return DispenserAnalytics(
+            totalGiven = totalGiven,
+            totalRemaining = totalRemaining,
+            totalCapacity = 12,
+            completedEvents = completed,
+            failedEvents = failed
+        )
     }
 
     fun signInWithGoogleIdToken(
@@ -177,7 +244,7 @@ class DispenserViewModel(
                     apiKeyCreatedAt = profile.apiKeyCreatedAt
                 )
             }
-            loadPairedDevice(profile.uid)
+            loadLinkedDevice(profile.uid, profile.apiKey)
         }
     }
 
@@ -200,12 +267,12 @@ class DispenserViewModel(
                     apiKeyCreatedAt = profile.apiKeyCreatedAt
                 )
             }
-            loadPairedDevice(profile.uid)
+            loadLinkedDevice(profile.uid, profile.apiKey)
         }
     }
 
     fun signIn(email: String, password: String) {
-        launchAction("Signed in — API key restored") {
+        launchAction("Signed in — API key synced") {
             val profile = repository.signIn(email, password)
             manualFallbackSignedIn = true
             _uiState.update {
@@ -219,12 +286,12 @@ class DispenserViewModel(
                     apiKeyCreatedAt = profile.apiKeyCreatedAt
                 )
             }
-            loadPairedDevice(profile.uid)
+            loadLinkedDevice(profile.uid, profile.apiKey)
         }
     }
 
     fun register(email: String, password: String, fullName: String) {
-        launchAction("Account created & API key generated") {
+        launchAction("Account created — API key ready") {
             val profile = repository.register(email, password, fullName)
             manualFallbackSignedIn = true
             _uiState.update {
@@ -238,57 +305,278 @@ class DispenserViewModel(
                     apiKeyCreatedAt = profile.apiKeyCreatedAt
                 )
             }
-            loadPairedDevice(profile.uid)
-        }
-    }
-
-    fun setPreference(
-        lowStockAlerts: Boolean = _uiState.value.lowStockAlertsEnabled,
-        buzzer: Boolean = _uiState.value.buzzerEnabled,
-        autoSync: Boolean = _uiState.value.autoSyncEnabled
-    ) {
-        _uiState.update {
-            it.copy(
-                lowStockAlertsEnabled = lowStockAlerts,
-                buzzerEnabled = buzzer,
-                autoSyncEnabled = autoSync
-            )
+            loadLinkedDevice(profile.uid, profile.apiKey)
         }
     }
 
     fun regenerateApiKey() {
         val state = _uiState.value
-        if (state.userId.isEmpty()) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null, statusMessage = null) }
-            val result = runCatching {
-                repository.regenerateApiKey(state.userId, state.apiKey)
+        if (state.userId.isBlank()) return
+        launchAction("API key regenerated — update USER_API_KEY on ESP8266") {
+            val updated = repository.regenerateApiKey(
+                userId = state.userId,
+                currentApiKey = state.apiKey,
+                deviceId = state.deviceId
+            )
+            _uiState.update {
+                it.copy(
+                    apiKey = updated.apiKey,
+                    apiKeyStatus = updated.apiKeyStatus,
+                    apiKeyCreatedAt = updated.apiKeyCreatedAt
+                )
             }
-            val updated = result.getOrNull()
-            if (updated != null) {
-                _uiState.update {
-                    it.copy(
-                        apiKey = updated.apiKey,
-                        apiKeyStatus = updated.apiKeyStatus,
-                        apiKeyCreatedAt = updated.apiKeyCreatedAt,
-                        isLoading = false,
-                        statusMessage = "API key regenerated"
-                    )
+            startDeviceObservers(updated.apiKey, state.deviceId)
+        }
+    }
+
+    fun signOut() {
+        manualFallbackSignedIn = false
+        stopObservers()
+        runCatching { repository.signOut() }
+        _uiState.value = DispenserUiState(isSignedIn = false)
+    }
+
+    fun updateDeviceId(newDeviceId: String) {
+        val clean = newDeviceId.trim().ifBlank { FirebaseRepository.DEFAULT_DEVICE_ID }
+        val uid = _uiState.value.userId
+        val apiKey = _uiState.value.apiKey
+        _uiState.update {
+            it.copy(
+                deviceId = clean,
+                deviceStatus = it.deviceStatus.copy(deviceId = clean),
+                statusMessage = "Linked to dispenser $clean"
+            )
+        }
+        viewModelScope.launch {
+            if (uid.isNotBlank()) {
+                runCatching { repository.linkDeviceId(uid, apiKey, clean) }
+            }
+            startDeviceObservers(apiKey, clean)
+        }
+    }
+
+    fun syncRtcClockNow() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            runCatching { repository.pushPhoneTimeForRtcSync(state.apiKey, state.deviceId) }
+                .onSuccess {
+                    showStatusMessage("Phone timestamp sent to ${state.deviceId} for DS3231 RTC sync")
                 }
-            } else {
-                val fallbackKey = "SMD-" + UUID.randomUUID().toString()
-                    .replace("-", "")
-                    .take(20)
-                    .uppercase()
-                hasLocalFallback = true
-                _uiState.update {
-                    it.copy(
-                        apiKey = fallbackKey,
-                        apiKeyStatus = "active",
-                        apiKeyCreatedAt = System.currentTimeMillis(),
-                        isLoading = false,
-                        statusMessage = "API key regenerated"
+                .onFailure {
+                    showError("Could not send RTC timestamp right now")
+                }
+        }
+    }
+
+    /**
+     * Saves one of the 3 registered medicines (name, dosage, loaded slot quantity 0..4)
+     * and updates its 4 assigned bits in the 12-slot wheel bitmask.
+     */
+    fun saveMedicine(medicineId: Int, name: String, dosage: String, loadedQty: Int) {
+        val safeQty = loadedQty.coerceIn(0, 4)
+        val cleanName = name.trim().ifBlank { "Medicine $medicineId" }
+        val cleanDosage = dosage.trim()
+        val state = _uiState.value
+        val devId = state.deviceId
+        val apiKey = state.apiKey
+
+        val updatedMask = rebuildSlotMaskForMedicine(
+            currentMask = state.deviceStatus.slotFilledMask,
+            medicineId = medicineId,
+            loadedQty = safeQty
+        )
+
+        var updatedMedicine = FirebaseRepository.defaultMedicine(medicineId)
+        _uiState.update { cur ->
+            val newMeds = cur.medicines.map { m ->
+                if (m.id == medicineId) {
+                    val edited = m.copy(
+                        name = cleanName,
+                        dosage = cleanDosage,
+                        remainingQty = safeQty
                     )
+                    updatedMedicine = edited
+                    edited
+                } else m
+            }
+            val newAlarms = cur.alarms.map { a ->
+                if (a.medicineId == medicineId) a.copy(medicineName = cleanName) else a
+            }
+            cur.copy(
+                medicines = newMeds,
+                alarms = newAlarms,
+                deviceStatus = cur.deviceStatus.copy(slotFilledMask = updatedMask),
+                analytics = computeAnalytics(newMeds, cur.history),
+                statusMessage = "Saved $cleanName ($safeQty/4 slots loaded)"
+            )
+        }
+
+        viewModelScope.launch {
+            runCatching { repository.saveMedicine(apiKey, devId, updatedMedicine, updatedMask) }
+                .onFailure { showError("Saved locally (offline); will sync when online.") }
+        }
+    }
+
+    /**
+     * Adds an alarm linked strictly to one of the 3 registered medicines,
+     * with multiple trigger times and optional skip dates ("YYYY-MM-DD").
+     * Syncs immediately to Android AlarmManager AND Firebase RTDB so ESP8266 stores
+     * it permanently in EEPROM until explicitly deleted by the user.
+     */
+    fun saveAlarm(
+        medicineId: Int,
+        times: List<String>,
+        quantity: Int,
+        skipDates: List<String>,
+        enabled: Boolean = true
+    ) {
+        val validTimes = times.map { it.trim() }.filter { isValidHhMm(it) }.distinct().sorted()
+        if (validTimes.isEmpty()) {
+            showError("Add at least one valid time (HH:mm).")
+            return
+        }
+        val state = _uiState.value
+        val med = state.medicines.firstOrNull { it.id == medicineId }
+            ?: FirebaseRepository.defaultMedicine(medicineId)
+        val safeQty = quantity.coerceIn(1, 4)
+        val validSkips = skipDates.map { it.trim() }.filter { isValidDateYmd(it) }.distinct().sorted()
+        val devId = state.deviceId
+        val apiKey = state.apiKey
+
+        val newAlarm = MedicineAlarm(
+            id = "alm_" + UUID.randomUUID().toString().take(8),
+            medicineId = medicineId,
+            medicineName = med.displayName,
+            times = validTimes,
+            quantity = safeQty,
+            enabled = enabled,
+            skipDates = validSkips
+        )
+
+        val updatedAlarms = (state.alarms + newAlarm)
+            .sortedBy { it.times.firstOrNull() ?: "23:59" }
+
+        AlarmScheduler.syncAlarms(getApplication(), updatedAlarms)
+        _uiState.update {
+            it.copy(
+                alarms = updatedAlarms,
+                statusMessage = "Alarm synced for ${med.displayName} — ESP8266 will retain it on RTC"
+            )
+        }
+
+        viewModelScope.launch {
+            runCatching { repository.saveAlarm(apiKey, devId, newAlarm) }
+                .onSuccess { rev -> _uiState.update { it.copy(alarmsRevision = rev) } }
+                .onFailure { showError("Local phone alarm active; ESP sync queued until online.") }
+        }
+    }
+
+    fun toggleAlarm(alarmId: String, enabled: Boolean) {
+        val state = _uiState.value
+        val updated = state.alarms.map { if (it.id == alarmId) it.copy(enabled = enabled) else it }
+        AlarmScheduler.syncAlarms(getApplication(), updated)
+        _uiState.update { it.copy(alarms = updated) }
+        viewModelScope.launch {
+            runCatching { repository.toggleAlarm(state.apiKey, state.deviceId, alarmId, enabled) }
+                .onSuccess { rev -> _uiState.update { it.copy(alarmsRevision = rev) } }
+        }
+    }
+
+    fun deleteAlarm(alarmId: String) {
+        val state = _uiState.value
+        val updated = state.alarms.filterNot { it.id == alarmId }
+        AlarmScheduler.syncAlarms(getApplication(), updated)
+        _uiState.update {
+            it.copy(
+                alarms = updated,
+                statusMessage = "Alarm deleted — removing from ESP8266 EEPROM on sync"
+            )
+        }
+        viewModelScope.launch {
+            runCatching { repository.deleteAlarm(state.apiKey, state.deviceId, alarmId) }
+                .onSuccess { rev -> _uiState.update { it.copy(alarmsRevision = rev) } }
+        }
+    }
+
+    /**
+     * Dispenses 1 (or requested quantity) pill of a selected medicine immediately.
+     * Sends manualCommand over API-key scoped RTDB when hardware is online, or logs fallback drop.
+     */
+    fun dropMedicineNow(medicineId: Int, quantity: Int = 1) {
+        val state = _uiState.value
+        val med = state.medicines.firstOrNull { it.id == medicineId } ?: return
+        if (med.remainingQty <= 0) {
+            showError("${med.displayName} has 0 pills left. Reload slots first.")
+            return
+        }
+
+        val dropQty = quantity.coerceIn(1, med.remainingQty)
+        val devId = state.deviceId
+        val apiKey = state.apiKey
+        val online = state.deviceStatus.isOnline
+
+        var mask = state.deviceStatus.slotFilledMask
+        var droppedSlot = med.startSlot
+        var cleared = 0
+        for (slot in med.startSlot..med.endSlot) {
+            val bit = 1 shl (slot - 1)
+            if ((mask and bit) != 0 && cleared < dropQty) {
+                if (cleared == 0) droppedSlot = slot
+                mask = mask and bit.inv()
+                cleared++
+            }
+        }
+        if (cleared < dropQty) {
+            val newRem = (med.remainingQty - dropQty).coerceAtLeast(0)
+            mask = rebuildSlotMaskForMedicine(mask, medicineId, newRem)
+        }
+
+        if (!online) {
+            val nowMs = System.currentTimeMillis()
+            val event = DispensingEvent(
+                id = "evt_$nowMs",
+                medicineId = med.id,
+                medicineName = med.displayName,
+                slotNumber = droppedSlot,
+                scheduledQty = dropQty,
+                dispensedQty = dropQty,
+                source = "manual_app",
+                status = "completed",
+                timestampMs = nowMs,
+                dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+            )
+            _uiState.update { cur ->
+                val newMeds = cur.medicines.map {
+                    if (it.id == med.id) {
+                        it.copy(
+                            remainingQty = (it.remainingQty - dropQty).coerceAtLeast(0),
+                            givenQty = it.givenQty + dropQty
+                        )
+                    } else it
+                }
+                val newHistory = listOf(event) + cur.history
+                cur.copy(
+                    medicines = newMeds,
+                    history = newHistory,
+                    deviceStatus = cur.deviceStatus.copy(slotFilledMask = mask),
+                    analytics = computeAnalytics(newMeds, newHistory),
+                    statusMessage = "Recorded manual drop: ${med.displayName} (Slot $droppedSlot) — device offline"
+                )
+            }
+            viewModelScope.launch {
+                runCatching {
+                    repository.logAppFallbackDrop(apiKey, devId, med, droppedSlot, mask)
+                }
+            }
+        } else {
+            _uiState.update {
+                it.copy(statusMessage = "Drop command sent via API key to $devId for ${med.displayName}...")
+            }
+            viewModelScope.launch {
+                runCatching {
+                    repository.sendManualDropCommand(apiKey, devId, med, dropQty)
+                }.onFailure {
+                    showError("Failed to send manual drop command.")
                 }
             }
         }
@@ -298,284 +586,22 @@ class DispenserViewModel(
         _uiState.update { it.copy(statusMessage = message) }
     }
 
-    fun signOut() {
-        manualFallbackSignedIn = false
-        hasLocalFallback = false
-        deviceCollectorsJob?.cancel()
-        runCatching { repository.signOut() }
-        _uiState.value = DispenserUiState(isSignedIn = false)
-    }
-
-    fun pairDevice(deviceId: String, deviceSecret: String) {
-        val state = _uiState.value
-        if (state.userId.isEmpty()) return
-        val cleanId = deviceId.trim().ifBlank { "MEDI_001" }
-        _uiState.update {
-            it.copy(
-                pairedDeviceId = cleanId,
-                deviceState = it.deviceState.copy(deviceId = cleanId),
-                statusMessage = "Dispenser $cleanId paired to your account"
-            )
-        }
-        startDeviceObservers(state.userId, cleanId)
-        viewModelScope.launch {
-            runCatching { repository.pairDevice(state.userId, cleanId, deviceSecret, state.apiKey) }
-                .onFailure { hasLocalFallback = true }
-        }
-    }
-
-    fun saveMedicineAndSchedule(
-        compartmentId: Int,
-        medicineName: String,
-        dosage: String,
-        pillForm: String,
-        colorHex: Long,
-        time: String,
-        tabletsPerDose: Int,
-        activeDays: List<String>,
-        notificationsEnabled: Boolean
-    ) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        val cleanName = medicineName.trim().ifBlank { "Medicine $compartmentId" }
-        val cleanDosage = dosage.trim().ifBlank { "250mg" }
-        val safeDose = tabletsPerDose.coerceIn(1, 5)
-        val newSchedule = MedicineSchedule(
-            id = "local-" + UUID.randomUUID().toString().take(8),
-            compartmentId = compartmentId,
-            time = time,
-            tabletsPerDose = safeDose,
-            enabled = notificationsEnabled,
-            activeDays = activeDays,
-            pillForm = pillForm,
-            colorHex = colorHex
-        )
-        _uiState.update { current ->
-            val updatedComps = current.compartments.map { c ->
-                if (c.id == compartmentId) {
-                    c.copy(
-                        medicineName = cleanName,
-                        dosage = cleanDosage,
-                        pillForm = pillForm,
-                        colorHex = colorHex
-                    )
-                } else c
-            }
-            current.copy(
-                compartments = updatedComps,
-                schedules = (current.schedules + newSchedule).sortedBy { it.time },
-                statusMessage = "Scheduled $cleanName ($safeDose pill(s)) in Container $compartmentId"
-            )
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.saveMedicineAndSchedule(
-                    uid, devId, compartmentId, cleanName, cleanDosage,
-                    pillForm, colorHex, time, safeDose, activeDays, notificationsEnabled
-                )
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun markDoseTakenManually(compartmentId: Int, tabletsTaken: Int) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            val targetName = current.compartments.firstOrNull { it.id == compartmentId }?.medicineName
-                ?: "Compartment $compartmentId"
-            val updatedComps = current.compartments.map { c ->
-                if (c.id == compartmentId) {
-                    c.copy(remainingQuantity = (c.remainingQuantity - tabletsTaken).coerceAtLeast(0))
-                } else c
-            }
-            val event = DispensingEvent(
-                id = "taken-" + UUID.randomUUID().toString().take(8),
-                compartmentId = compartmentId,
-                medicineName = targetName,
-                scheduledQuantity = tabletsTaken,
-                detectedQuantity = tabletsTaken,
-                timestamp = Timestamp.now(),
-                status = "taken"
-            )
-            current.copy(
-                compartments = updatedComps,
-                dispensingHistory = listOf(event) + current.dispensingHistory,
-                statusMessage = "Marked $targetName dose taken (-$tabletsTaken)"
-            )
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.markDoseTakenManually(uid, devId, compartmentId, tabletsTaken)
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun updateCompartment(
-        compartmentId: Int,
-        medicineName: String,
-        initialQuantity: Int,
-        lowStockLimit: Int,
-        resetRemaining: Boolean
-    ) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            val updatedComps = current.compartments.map { c ->
-                if (c.id == compartmentId) {
-                    c.copy(
-                        medicineName = medicineName.trim(),
-                        initialQuantity = initialQuantity.coerceAtLeast(0),
-                        lowStockLimit = lowStockLimit.coerceAtLeast(0),
-                        remainingQuantity = if (resetRemaining) initialQuantity.coerceAtLeast(0) else c.remainingQuantity
-                    )
-                } else c
-            }
-            current.copy(
-                compartments = updatedComps,
-                statusMessage = "Updated compartment $compartmentId"
-            )
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.updateCompartmentSettings(
-                    uid, devId, compartmentId, medicineName,
-                    initialQuantity, lowStockLimit, resetRemaining
-                )
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun refillContainerToFull(compartmentId: Int) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            val targetName = current.compartments.firstOrNull { it.id == compartmentId }?.medicineName
-                ?: "Container $compartmentId"
-            val updatedComps = current.compartments.map { c ->
-                if (c.id == compartmentId) {
-                    c.copy(initialQuantity = 5, remainingQuantity = 5, lowStockLimit = 1)
-                } else c
-            }
-            val refillEvent = RefillEvent(
-                id = "rf-" + UUID.randomUUID().toString().take(8),
-                compartmentId = compartmentId,
-                medicineName = targetName,
-                quantityAdded = 5,
-                timestamp = Timestamp.now()
-            )
-            current.copy(
-                compartments = updatedComps,
-                refillHistory = listOf(refillEvent) + current.refillHistory,
-                statusMessage = "Refilled $targetName (Container $compartmentId) to 5 pills"
-            )
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.refillContainerToFive(uid, devId, compartmentId, 5)
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun addRefill(compartmentId: Int, quantityAdded: Int) {
-        if (quantityAdded <= 0) return
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            val targetName = current.compartments.firstOrNull { it.id == compartmentId }?.medicineName
-                ?: "Compartment $compartmentId"
-            val updatedComps = current.compartments.map { c ->
-                if (c.id == compartmentId) {
-                    c.copy(remainingQuantity = c.remainingQuantity + quantityAdded)
-                } else c
-            }
-            val refillEvent = RefillEvent(
-                id = "rf-" + UUID.randomUUID().toString().take(8),
-                compartmentId = compartmentId,
-                medicineName = targetName,
-                quantityAdded = quantityAdded,
-                timestamp = Timestamp.now()
-            )
-            current.copy(
-                compartments = updatedComps,
-                refillHistory = listOf(refillEvent) + current.refillHistory,
-                statusMessage = "Added $quantityAdded tablet(s) to compartment $compartmentId"
-            )
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.addRefill(uid, devId, compartmentId, quantityAdded)
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun toggleSchedule(scheduleId: String, enabled: Boolean) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            current.copy(
-                schedules = current.schedules.map { s ->
-                    if (s.id == scheduleId) s.copy(enabled = enabled) else s
-                }
-            )
-        }
-        if (scheduleId.startsWith("local-") || scheduleId.startsWith("default-")) {
-            hasLocalFallback = true
-            return
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.toggleSchedule(uid, devId, scheduleId, enabled)
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
-    fun deleteSchedule(scheduleId: String) {
-        val uid = _uiState.value.userId
-        val devId = _uiState.value.pairedDeviceId.ifBlank { "MEDI_001" }
-        _uiState.update { current ->
-            current.copy(
-                schedules = current.schedules.filterNot { it.id == scheduleId },
-                statusMessage = "Schedule deleted"
-            )
-        }
-        if (scheduleId.startsWith("local-") || scheduleId.startsWith("default-")) {
-            hasLocalFallback = true
-            return
-        }
-        viewModelScope.launch {
-            val result = runCatching {
-                repository.deleteSchedule(uid, devId, scheduleId)
-            }
-            if (result.isFailure) {
-                hasLocalFallback = true
-            }
-        }
-    }
-
     fun showError(message: String) {
         _uiState.update { it.copy(errorMessage = message) }
     }
 
     fun clearMessages() {
         _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
+    }
+
+    private fun rebuildSlotMaskForMedicine(currentMask: Int, medicineId: Int, loadedQty: Int): Int {
+        val startIdx = (medicineId - 1) * 4
+        var mask = currentMask and 0x0FFF
+        for (offset in 0 until 4) {
+            val bit = 1 shl (startIdx + offset)
+            mask = if (offset < loadedQty) (mask or bit) else (mask and bit.inv())
+        }
+        return mask
     }
 
     private fun launchAction(successMsg: String?, block: suspend () -> Unit) {
@@ -593,6 +619,20 @@ class DispenserViewModel(
                         )
                     }
                 }
+        }
+    }
+
+    companion object {
+        fun isValidHhMm(value: String): Boolean {
+            val parts = value.trim().split(":")
+            if (parts.size != 2) return false
+            val h = parts[0].toIntOrNull() ?: return false
+            val m = parts[1].toIntOrNull() ?: return false
+            return h in 0..23 && m in 0..59
+        }
+
+        fun isValidDateYmd(value: String): Boolean {
+            return Regex("""^\d{4}-\d{2}-\d{2}$""").matches(value.trim())
         }
     }
 }
