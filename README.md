@@ -1,97 +1,96 @@
-# MediKit – 12-Slot IoT Smart Medicine Reminder & Automatic Dispenser
+# MediKit — IoT-Based Smart Medicine Reminder & Automatic Dispenser
 
-A clean, minimal **12-Slot (3 Medicines × 4 Single-Pill Slots) Automatic Medicine Dispenser** designed for easy **PVC foam sheet (Sunboard)** fabrication, combining:
-
-1. **Streamlined Android App (`AndroidApp/`):** Kotlin + Jetpack Compose + Material 3 + Firebase Auth & Realtime Database + Local `AlarmManager` notifications (works even if the dispenser is offline).
-2. **Direct Firebase Realtime Database Sync (Free Spark Plan):** No paid Cloud Functions required — both Android and NodeMCU ESP8266 sync directly over `/dispenser/{DEVICE_ID}` (`medkit-1-default-rtdb`).
-3. **NodeMCU ESP8266 Firmware (`SmartMedicineDispenser/`):** Drives a **12-slot circular PVC foam wheel (`30°` clock-face spacing)** with selectable **NEMA 17 (`A4988`)** or **5V `28BYJ-48` (`ULN2003`)** stepper motor, a mandatory **`SG90` bottom drop-gate shutter**, **IR pill-drop counter**, **DS3231 RTC**, **16×2 I²C LCD**, and **BC547 buzzer**.
+An offline-resilient **12-Slot (`3 Medicines × 4 Single-Pill Slots`) Automatic Medicine Dispenser** engineered for minimal **`3 mm` (`0.3 cm`) PVC foam board (Sunboard)** fabrication, closed-loop infrared (IR) drop verification, battery-backed `DS3231` RTC scheduling, and real-time Android telemetry.
 
 ---
 
-## Mechanical Design — 12-Slot PVC Foam Sheet Wheel (`3 × 4`)
+## Key Highlights
 
-- **Wheel Geometry:** `18 cm` diameter disc cut from **3mm PVC foam sheet**, with a **`4 cm` central hub circle** and **12 radial divider fins spaced every `30°`** (identical to a 12-hour clock face).
-- **Fixed Slot Mapping (1 Pill per Physical Slot — Zero Stacking / Zero Jamming):**
-  - **Slots 1–4** → **Medicine 1** (up to 4 pills)
-  - **Slots 5–8** → **Medicine 2** (up to 4 pills)
-  - **Slots 9–12** → **Medicine 3** (up to 4 pills)
-- **Bottom Plate & Mandatory `SG90` Shutter:** A stationary **5mm PVC foam base plate** (double-layered to `10 mm` under a `NEMA 17` motor) with **1 drop hole** and a `45°` angled slide chute. The **`SG90` servo arm stays `CLOSED (0°)` while the wheel rotates across filled slots**, opening to `90°` only when the target slot stops over the drop hole.
+1. **Jam-Free 12-Slot (`3 × 4`) Rotary Wheel:** `16.0 cm` diameter open-bottom wheel inside a compact `18.0 × 18.0 × 10.0 cm` `3 mm` PVC enclosure (`30°` clock-face spacing, **1 pill per physical slot**). An under-deck **`SG90` shutter** stays `CLOSED (0°)` during rotation and opens (`90°`) only over the target slot.
+2. **Closed-Loop IR Drop Verification:** Active-`LOW` IR sensor on the `45°` chute verifies physical tablet release (`10 ms` debounce) and executes one automatic retry if needed before updating slot inventory.
+3. **True Offline Autonomy (`DS3231` RTC + Checksummed EEPROM):** Synchronized schedules, `YYYY-MM-DD` skip dates, and the 12-bit `slotFilledMask` are stored in `2,048`-byte XOR-checksummed EEPROM (`0x4D55`) so doses dispense reliably without Wi-Fi until explicitly deleted from the app.
+4. **MediKit Android App (`Kotlin` + `Jetpack Compose`):** Features live **Medicine Analytics**, visual **12-slot wheel controls**, **Multi-Time Alarms + Skip Dates**, **Permanent `SMD-*` API-Key Telemetry**, and reboot-safe local `AlarmManager` notifications (`BootReceiver`).
 
 ---
 
 ## Repository Structure
 
 ```text
-Smart medicine Dispenser/
-├── README.md
-├── AndroidApp/                            # Streamlined Kotlin + Jetpack Compose Material 3 app
+.
+├── README.md                              # Public project overview & quick-start guide
+├── AndroidApp/                            # Kotlin + Jetpack Compose Material 3 mobile app
+│   ├── README.md                          # Android build & Firebase setup guide
 │   └── app/src/main/java/com/smartmed/dispenser/
-│       ├── MainActivity.kt                # Google Sign-In, Notification permission & Compose entry
-│       ├── model/DispenserModels.kt       # 3×4 MedicineSlotGroup, MedicineAlarm, Analytics, DeviceStatus
-│       ├── data/FirebaseRepository.kt     # Direct RTDB sync under /dispenser/{deviceId}/
-│       ├── notifications/
-│       │   ├── AlarmScheduler.kt          # Local AlarmManager sync & Dispenser-Offline alerts
-│       │   └── AlarmReceiver.kt           # Daily local notifications honoring skipDates
-│       ├── ui/DispenserViewModel.kt       # StateFlow, analytics, 12-bit slot mask & heartbeat watchdog
-│       ├── ui/DispenserScreens.kt         # 3-Tab UI: Analytics (Home), My Medicines, Alarms
+│       ├── MainActivity.kt                # Sign-in, permissions & Compose entry point
+│       ├── model/DispenserModels.kt       # 3×4 MedicineSlotGroup, MedicineAlarm, Analytics
+│       ├── data/FirebaseRepository.kt     # API-key-scoped RTDB telemetry & sync
+│       ├── notifications/                 # AlarmScheduler, AlarmReceiver & BootReceiver
+│       ├── ui/                            # DispenserViewModel & MediKit Compose screens
 │       └── fcm/DispenserMessagingService.kt
-├── SmartMedicineDispenser/                # NodeMCU ESP8266 Arduino C++ firmware (12-slot)
-│   ├── SmartMedicineDispenser.ino         # Main loop & 115200-baud Serial CLI
-│   ├── config.h                           # NEMA 17 / 28BYJ-48 toggle, pins, Wi-Fi & RTDB URL
-│   ├── dispenser_control.h                # Shortest-path 30° indexing, SG90 shutter & IR drop counter
-│   ├── reminder_scheduler.h               # 12-slot bitmask, multi-alarm + skipDates & EEPROM (0x4D54)
-│   ├── firebase_client.h                  # Direct RTDB HTTPS REST (.json) sync + manualCommand handler
-│   ├── rtc_manager.h                      # DS3231 I²C timekeeping & bus health monitor
-│   ├── lcd_manager.h                      # Flicker-free 16×2 I²C LCD status views
-│   └── README.md
-└── doc/                                   # Academic 50% Progress Reports (DOCX & PDF)
+├── SmartMedicineDispenser/                # NodeMCU ESP8266 C++ non-blocking firmware
+│   ├── README.md                          # Firmware modules, CLI commands & build guide
+│   ├── SmartMedicineDispenser.ino         # Main loop, button handler & 115200-baud CLI
+│   ├── config.h                           # Driver toggle, GPIO map & placeholder config
+│   ├── dispenser_control.h                # Shortest-path 30° indexing, SG90 & IR check
+│   ├── reminder_scheduler.h               # 12-bit slot mask, skipDates & EEPROM (0x4D55)
+│   ├── firebase_client.h                  # API-key REST sync & live hardware telemetry
+│   ├── rtc_manager.h                      # DS3231 I2C timekeeping & health monitor
+│   └── lcd_manager.h                      # Flicker-free 16×2 I2C LCD views
+└── doc/                                   # Project reports, IEEE paper, PPT & CAD sheets
+    ├── README.md                          # Index of reports, presentation & blueprints
+    ├── Smart_Medicine_Dispenser_IEEE_Research_Paper.docx
+    ├── Smart_Medicine_Reminder_Final_Project_Report.docx
+    ├── Smart_Medicine_Reminder_Final_Presentation.pptx
+    ├── Smart_Medicine_Reminder_50_Percent_Progress_Report.docx
+    ├── pvc_3mm_design/                    # 3 mm (0.3 cm) PVC exploded & cm cut-sheets
+    └── images/                            # Linked figure/photo slots for report & PPT
 ```
 
 ---
 
 ## Hardware Pin Allocation (NodeMCU ESP8266 ESP-12E)
 
-Toggle `#define USE_ULN2003_28BYJ48` in [`SmartMedicineDispenser/config.h`](SmartMedicineDispenser/config.h):
-- **`0` (Default — `NEMA 17 + A4988`):** Uses 2 motor pins (`D5 STEP`, `D6 DIR`) and keeps the `D3` physical Acknowledge/Sync button.
-- **`1` (`28BYJ-48 + ULN2003` — 5V Single Rail):** Lightweight motor for PVC foam; uses 4 pins (`D5, D6, D8, D3`) powered from one **5V 2A** supply alongside the `SG90`, `LCD`, and `Buzzer`.
+Configure `#define USE_ULN2003_28BYJ48` in [`SmartMedicineDispenser/config.h`](./SmartMedicineDispenser/config.h):
+- **`0` (Default — `NEMA 17 + A4988`):** 2 pins (`D5 STEP`, `D6 DIR`) + keeps `D3` physical Acknowledge/Sync button.
+- **`1` (`28BYJ-48 + ULN2003` — 5V Single Rail):** 4 pins (`D5, D6, D8, D3`) powered from one regulated `5V` supply.
 
-| Component | Signal | NodeMCU Pin | ESP8266 GPIO | Notes |
-| --- | --- | :---: | :---: | --- |
-| DS3231 RTC & 16×2 LCD | SDA / SCL | `D2` / `D1` | GPIO 4 / 5 | Shared 3.3V-safe I²C bus (`0x68` RTC, `0x27` LCD) |
-| A4988 (`USE_ULN2003=0`) | `STEP` / `DIR` | `D5` / `D6` | GPIO 14 / 12 | `30°` per slot (`1/8` microstep recommended) |
-| ULN2003 (`USE_ULN2003=1`) | `IN1..IN4` | `D5,D6,D8,D3` | GPIO 14,12,15,0 | 5V `28BYJ-48` (`2048` full steps/rev) |
-| SG90 Bottom Gate Shutter | PWM Signal | `D7` | GPIO 13 | `0°` closed while rotating; `90°` open to drop |
-| IR Obstacle Drop Sensor | OUT | `D4` | GPIO 2 | Active `LOW` (`INPUT_PULLUP`), verifies drop |
-| Active Buzzer Stage | Control | `D0` | GPIO 16 | Via `1 kΩ` resistor to `BC547` NPN base |
-| Ack / Sync Button (`A4988` only) | Signal | `D3` | GPIO 0 | Short press: ack/sync; 2 s hold: reset today's flags |
-
----
-
-## API-Key-Scoped Firebase Realtime Database Schema (`/apiKeys/{USER_API_KEY}/dispenser/MEDI_001/`)
-
-No paid Cloud Functions are needed. Signing into the MediKit app issues a permanent **`SMD-...` API key** (view/copy/regenerate in **Settings → API Key Management**). Both the Android app and ESP8266 stream telemetry and commands under `https://medkit-1-default-rtdb.firebaseio.com/apiKeys/{USER_API_KEY}/dispenser/{DEVICE_ID}/`:
-
-- `status`: `online`, `lastSeenMs` (server timestamp), `rtcTime`, `dispensingState`, `slotFilledMask` (`0x0FFF` = all 12 slots loaded), `currentSlot` (`1–12`), `syncedAlarmCount`, `syncedRevision`, `wifiRssi`, `pendingOfflineEvents`.
-- `medicines/med1..med3`: `name`, `dosage`, `remainingQty` (`0–4`), `givenQty` (analytics total), `startSlot`, `endSlot`.
-- `alarms/{alarmId}` + `alarmsRevision`: `medicineId` (`1–3`), `medicineName`, `times` (`["08:00", "20:00"]`), `quantity` (`1–4`), `enabled`, `skipDates` (`["2026-12-05"]`). Recorded permanently in ESP8266 EEPROM until deleted from mobile.
-- `manualCommand`: Instant `"Drop 1 Pill"` trigger from the Android app (`status: "pending"` → `"completed"`).
-- `history/{eventId}`: IR-verified drop telemetry (`slotNumber` `1..12`, `dispensedQty`, `source`, `status`, `timestampMs`).
+| Module / Component | Signal | NodeMCU Pin | ESP8266 GPIO | Role |
+| :--- | :--- | :---: | :---: | :--- |
+| DS3231 RTC & 16×2 LCD | `SDA` / `SCL` | `D2` / `D1` | GPIO 4 / 5 | Shared I²C bus (`0x68` RTC, `0x27` LCD) |
+| A4988 Stepper (`=0`) | `STEP` / `DIR` | `D5` / `D6` | GPIO 14 / 12 | `30°` per slot shortest-path indexing |
+| ULN2003 Stepper (`=1`) | `IN1..IN4` | `D5,D6,D8,D3` | GPIO 14,12,15,0 | 5V `28BYJ-48` (`2048` steps/rev) |
+| SG90 Gate Shutter | PWM | `D7` | GPIO 13 | `0°` closed while moving; `90°` open at target |
+| IR Drop Sensor | `OUT` | `D4` | GPIO 2 | Active `LOW` (`10 ms` debounce), verifies drop |
+| Active Buzzer (`BC547`) | Base Drive | `D0` | GPIO 16 | Audible reminder & tactile confirmation |
+| Ack / Sync Button (`=0`) | Input | `D3` | GPIO 0 | Short press: ack/sync; `2 s` hold: reset flags |
 
 ---
 
-## Streamlined MediKit Android App (Original UI, 3 Focused Tabs)
+## Sanitized Firebase Realtime Database Schema
 
-1. **Home (Analytics, Wheel & Logs):** Original MediKit dashboard (`PortraitAvatar`, month/day selector, swipeable `To take` dose cards) plus the **Medicine Analytics** summary (**Given / Remaining `X/12` / Verified %** & per-medicine progress bars), visual **12-slot wheel cards (`Slots 1–4`, `5–8`, `9–12`)** with one-tap **`Drop 1 Pill`** and **`Edit / Load`**, active **Synced Alarms** (showing ESP8266 EEPROM confirmation), and real-time drop logs.
-2. **`+` (Set Alarm & Skip Dates):** Original curved dark-teal header screen to pick strictly from your **3 registered medicines**, set **quantity per alarm**, add **multiple daily times**, and pick **Skip Dates (`YYYY-MM-DD`)** on which dispensing and notifications will not fire.
-3. **Settings (API Key, My 3 Medicines & Hardware Telemetry):** Original MediKit profile header, **API Key Management** (`Show/Hide`, `Copy Key`, `Regenerate` with safe data migration + old-key revocation), **My 3 Medicines (`4 slots each`)**, live **Hardware & RTC Telemetry** (`Slot`, `ESP EEPROM Alarms`, `Wi-Fi RSSI`, `Sync RTC`), and Log Out.
-4. **Offline-Safe Notifications & Persistent RTC Alarms:** Syncs every alarm to **Android `AlarmManager` + `SharedPreferences` + `BootReceiver`** (survives offline mode and phone reboots) and stores every synchronized alarm permanently in **ESP8266 EEPROM (`DS3231` RTC)** until you explicitly delete it on mobile, uploading offline drop telemetry automatically once Wi-Fi reconnects.
+Both the Android app and ESP8266 communicate over HTTPS REST under your own Firebase Realtime Database URL (`https://<YOUR-FIREBASE-PROJECT>-default-rtdb.firebaseio.com`) scoped by a user-specific `SMD-*` API key:
+
+```text
+/apiKeys/<USER_API_KEY>/dispenser/<DEVICE_ID>/
+├── status          # online, lastSeenMs, rtcTime, currentSlot, slotFilledMask, syncedAlarmCount, wifiRssi
+├── medicines       # med1 (Slots 1–4), med2 (Slots 5–8), med3 (Slots 9–12): name, dosage, remainingQty, givenQty
+├── alarms          # {alarmId}: medicineId, times[], quantity, enabled, skipDates[]
+├── alarmsRevision  # Monotonic revision ensuring ESP8266 retains alarms until deleted on mobile
+├── manualCommand   # One-tap "Drop 1 Pill" trigger (pending -> completed / failed)
+└── history         # {eventId}: slotNumber, dispensedQty, source (rtc_alarm | manual_app), timestampMs
+```
 
 ---
 
-## Quick Setup
+## Quick Start & Credential Safety
 
-1. **Android App (`AndroidApp/`):** Open in Android Studio (or run `.\gradlew.bat assembleDebug`), sign in with Google or Email, open **Settings → API Key Management**, copy your permanent **`SMD-...`** key, register your 3 medicines, and configure alarms.
-2. **ESP8266 Firmware (`SmartMedicineDispenser/`):**
-   - Install **RTClib**, **LiquidCrystal I2C**, and **ArduinoJson** (v7+) for board **NodeMCU 1.0 (ESP-12E Module)**.
-   - Set `USE_ULN2003_28BYJ48` (`0` or `1`), `WIFI_STA_SSID`, `WIFI_STA_PASS`, `USER_API_KEY` (your `SMD-...` key), and `DEVICE_ID` (`"MEDI_001"`) in [`SmartMedicineDispenser/config.h`](SmartMedicineDispenser/config.h) — or update the key anytime over Serial via `APIKEY SMD-...`.
-   - Flash and open Serial Monitor (`115200` baud) to calibrate Slot 1 (`STEP` / `HOME`) and test (`STATUS`, `APIKEY SMD-...`, `DROP 1 1`, `SLOT 5`, `LOAD 1 4`, `SYNC`).
+1. **Android Application (`./AndroidApp`):**
+   - Place your own Firebase `google-services.json` inside `AndroidApp/app/` and configure your RTDB instance URL.
+   - Build via Android Studio or run `./gradlew assembleDebug`.
+   - Sign in, open **Settings → API Key Management**, and copy your generated `SMD-...` key.
+2. **ESP8266 Firmware (`./SmartMedicineDispenser`):**
+   - Install **RTClib**, **LiquidCrystal I2C**, and **ArduinoJson (v7+)** for **NodeMCU 1.0 (ESP-12E Module)**.
+   - Set `WIFI_STA_SSID`, `WIFI_STA_PASS`, `FIREBASE_RTDB_URL`, and `USER_API_KEY` locally in `SmartMedicineDispenser/config.h` (or send `APIKEY SMD-...` over `115200`-baud Serial without reflashing).
+   - **Never commit personal Wi-Fi passwords, private keystores, or live `SMD-*` keys to a public repository.**
+3. **Documentation & CAD Cut-Sheets (`./doc`):**
+   - See [`doc/README.md`](./doc/README.md) for the **IEEE Research Paper**, **Final Project Report**, **Final Presentation PPTX**, and **`3 mm` PVC centimeter blueprints**.

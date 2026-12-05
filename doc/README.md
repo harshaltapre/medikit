@@ -1,0 +1,19 @@
+# Project Documentation, Research Paper & Presentation (`doc/`)
+
+This directory contains all academic, technical, presentation, and mechanical fabrication documents for the **IoT-Based Smart Medicine Reminder and Automatic Dispenser System (MediKit)**.
+
+## Main Deliverables
+
+1. **IEEE Two-Column Research Paper:**
+   - [`Smart_Medicine_Dispenser_IEEE_Research_Paper.docx`](./Smart_Medicine_Dispenser_IEEE_Research_Paper.docx) — Complete IEEE conference-format manuscript (*Title, Author Block, Abstract, Keywords, I. Introduction, II. Literature Review, III. Problem Statement & Objectives, IV. Methodology, V. Results, VI. Discussion, VII. Conclusion & Future Scope, and IEEE References*).
+2. **100% Final Project Technical Report:**
+   - [`Smart_Medicine_Reminder_Final_Project_Report.docx`](./Smart_Medicine_Reminder_Final_Project_Report.docx) — Full institutional project report (*Cover Page, Certificate, Declaration, Acknowledgement, Abstract, TOC/LOF/LOT, Chapters 1–6, Bill of Materials, Test Matrix, and References*) with bordered, clickable `./images/...` figure placeholder boxes.
+3. **Final Project Presentation (15 Slides, 16:9):**
+   - [`Smart_Medicine_Reminder_Final_Presentation.pptx`](./Smart_Medicine_Reminder_Final_Presentation.pptx) — Widescreen presentation deck styled in MediKit's Forest-Teal & Warm-Gold theme with clickable `./images/...` photo placeholder cards.
+4. **50% Milestone Progress Report:**
+   - [`Smart_Medicine_Reminder_50_Percent_Progress_Report.docx`](./Smart_Medicine_Reminder_50_Percent_Progress_Report.docx) & [`.pdf`](./Smart_Medicine_Reminder_50_Percent_Progress_Report.pdf)
+5. **3 mm (`0.3 cm`) PVC Foam Board Mechanical Design & Cut-Sheets:**
+   - [`./pvc_3mm_design/`](./pvc_3mm_design/) — 4-layer exploded view with exact centimeter (`cm`) dimensions, 2D ruler-ready layer templates, and single-sheet `2 ft × 2 ft` cut layout.
+6. **Linked Figure & Photo Placeholders:**
+   - [`./images/`](./images/) — Target folder referenced by hyperlinks in both the Final Project Report (`.docx`) and Final Presentation (`.pptx`). See [`./images/README.md`](./images/README.md) for exact filenames when adding your photos.
+

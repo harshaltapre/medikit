@@ -8,11 +8,22 @@ local.properties
 *.ap_
 *.dex
 
-# IDE files
+# Signing keys, environment & local secrets (prevent credential leaks)
+*.jks
+*.keystore
+.env
+*.env
+secrets.properties
+**/secrets.properties
+
+# Microsoft Office temporary lock files & unrelated template files
+~$*
+**/~$*
+*Solar_Tracking*
+
+# IDE & OS files
 .idea/
 *.iml
 .vscode/
-
-# OS files
 .DS_Store
 Thumbs.db
