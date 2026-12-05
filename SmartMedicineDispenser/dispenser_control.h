@@ -6,67 +6,106 @@
 #include "config.h"
 
 /**
- * Non-blocking actuator & sensor controller for the 12-slot PVC rotary wheel:
- *  - Indexes any physical slot (0..11, 30 deg apart) via shortest-path stepping
- *    using either NEMA 17 + A4988 OR 28BYJ-48 + ULN2003 (selected in config.h).
- *  - Keeps SG90 bottom drop-gate shutter strictly CLOSED (0 deg) while rotating
- *    across filled slots, opening (90 deg) only after stopping over target slot.
- *  - Confirms physical pill drop via active-LOW IR sensor (D4) with retry.
- *  - Drives BC547 NPN buzzer stage (D0) non-blockingly.
+ * Non-blocking dual-servo electromechanical controller optimized for 3.7V Li-ion + TP4056 power:
+ *  - Servo 1 (360° Continuous Rotation on D5): Shortest-path bidirectional compartment indexing
+ *    across Slots 1..12 (30° per slot). Automatically detaches after neutral brake so the 360°
+ *    servo never creeps or drains the rechargeable battery cell while idle.
+ *  - Servo 2 (180° Positional on D7): Slot drop gate kept strictly CLOSED (0°) during rotation,
+ *    opened (GATE_OPEN_ANGLE) over the target compartment, then closed and detached.
  */
 class DispenserControl {
  public:
-  enum DispenseState : uint8_t {
-    STATE_IDLE = 0,
-    STATE_STEPPING,
-    STATE_TRAY_SETTLE,
-    STATE_GATE_OPENING,
-    STATE_GATE_CLOSING,
-    STATE_RETRY_WAIT,
-    STATE_DONE
-  };
+  void begin(uint16_t initialMsPerSlot = DEFAULT_360_MS_PER_SLOT) {
+    _msPerSlot = (initialMsPerSlot >= 30U && initialMsPerSlot <= 2000U)
+                     ? initialMsPerSlot
+                     : DEFAULT_360_MS_PER_SLOT;
 
-  void begin() {
-    pinMode(PIN_BUZZER, OUTPUT);
-    digitalWrite(PIN_BUZZER, LOW);
+    // Ensure 360° rotor servo is idle and 180° slot gate starts strictly CLOSED (0°)
+    _rotorServo.detach();
 
-#if USE_ULN2003_28BYJ48
-    pinMode(PIN_ULN_IN1, OUTPUT);
-    pinMode(PIN_ULN_IN2, OUTPUT);
-    pinMode(PIN_ULN_IN3, OUTPUT);
-    pinMode(PIN_ULN_IN4, OUTPUT);
-    releaseUlnCoils();
-#else
-    pinMode(PIN_STEPPER_STEP, OUTPUT);
-    pinMode(PIN_STEPPER_DIR, OUTPUT);
-    digitalWrite(PIN_STEPPER_STEP, LOW);
-    digitalWrite(PIN_STEPPER_DIR, LOW);
-#endif
-
-    pinMode(PIN_IR_SENSOR, INPUT_PULLUP);
-    resetIrDebounce();
-
-    // Always close bottom shutter before any tray motion
     _gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
     _gateServo.write(GATE_CLOSED_ANGLE);
-    delay(450);
+    delay(350);
     _gateServo.detach();
 
-    _state = STATE_IDLE;
+    _currentSlotIdx = 0; // Boot home = Slot 1 (index 0)
     _activeSlot = -1;
-    _currentStepPos = 0;
-    _alarmActive = false;
-    _beepActive = false;
+    _state = STATE_IDLE;
+  }
+
+  void setMsPerSlot(uint16_t ms) {
+    if (ms >= 30U && ms <= 2000U) {
+      _msPerSlot = ms;
+    }
+  }
+
+  uint16_t msPerSlot() const {
+    return _msPerSlot;
   }
 
   void update() {
-    updateIrSensor();
-    updateMachine();
-    updateBuzzer();
+    if (_state == STATE_IDLE || _state == STATE_DONE) {
+      return;
+    }
+
+    unsigned long nowMs = millis();
+
+    switch (_state) {
+      case STATE_ROTATING:
+        if (nowMs - _stateTimestamp >= _rotationDurationMs) {
+          // Apply active neutral stop pulse before detaching 360° continuous servo
+          _rotorServo.writeMicroseconds(SERVO_360_STOP_US);
+          _currentSlotIdx = static_cast<uint8_t>(_activeSlot);
+          _state = STATE_ROTOR_BRAKE;
+          _stateTimestamp = nowMs;
+        }
+        break;
+
+      case STATE_ROTOR_BRAKE:
+        if (nowMs - _stateTimestamp >= ROTOR_BRAKE_MS) {
+          _rotorServo.detach(); // Zero creep & zero idle Li-ion battery drain
+          _state = STATE_ROTOR_SETTLE;
+          _stateTimestamp = nowMs;
+        }
+        break;
+
+      case STATE_ROTOR_SETTLE:
+        if (nowMs - _stateTimestamp >= ROTOR_SETTLE_MS) {
+          // Target compartment settled over drop chute -> open 180° gate servo
+          _gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+          _gateServo.write(GATE_OPEN_ANGLE);
+          _state = STATE_GATE_OPEN;
+          _stateTimestamp = nowMs;
+          Serial.print(F("[GATE-180] Opened slot gate over Slot "));
+          Serial.println(_activeSlot + 1);
+        }
+        break;
+
+      case STATE_GATE_OPEN:
+        if (nowMs - _stateTimestamp >= GATE_OPEN_HOLD_MS) {
+          _gateServo.write(GATE_CLOSED_ANGLE);
+          _state = STATE_GATE_CLOSING;
+          _stateTimestamp = nowMs;
+        }
+        break;
+
+      case STATE_GATE_CLOSING:
+        if (nowMs - _stateTimestamp >= GATE_CLOSE_SETTLE_MS) {
+          _gateServo.detach(); // Conserve battery power once gate is shut
+          _state = STATE_DONE;
+          Serial.print(F("[GATE-180] Closed slot gate for Slot "));
+          Serial.println(_activeSlot + 1);
+        }
+        break;
+
+      default:
+        break;
+    }
   }
 
   /**
-   * Rotates to physical slotIdx (0..11) and pulses the SG90 shutter to drop its 1 pill.
+   * Indexes the wheel to slotIdx (0..11) via shortest-path 360° servo rotation,
+   * then cycles the 180° gate servo open and closed to release 1 pill.
    */
   bool startDispenseSlot(uint8_t slotIdx) {
     if (slotIdx >= NUM_SLOTS || _state != STATE_IDLE) {
@@ -74,46 +113,38 @@ class DispenserControl {
     }
 
     _activeSlot = static_cast<int8_t>(slotIdx);
-    _pillDetected = false;
-    _attemptCount = 0;
-    _dropDetectedMs = 0;
-    _lastIrTriggerMs = 0;
-    resetIrDebounce();
 
-    // Exact rounded target step for 12 slots (eliminates cumulative drift across 360 deg)
-    int32_t targetStep =
-        (static_cast<int32_t>(slotIdx) * static_cast<int32_t>(STEPS_PER_REVOLUTION) +
-         (NUM_SLOTS / 2)) / NUM_SLOTS;
-
-    int32_t diff = targetStep - _currentStepPos;
-    int32_t halfRev = static_cast<int32_t>(STEPS_PER_REVOLUTION) / 2;
-    if (diff > halfRev) {
-      diff -= STEPS_PER_REVOLUTION;
-    } else if (diff < -halfRev) {
-      diff += STEPS_PER_REVOLUTION;
+    // Shortest-path slot delta in [-6, +6] across the 12-slot wheel
+    int8_t diff = static_cast<int8_t>(slotIdx) - static_cast<int8_t>(_currentSlotIdx);
+    int8_t halfSlots = static_cast<int8_t>(NUM_SLOTS / 2);
+    if (diff > halfSlots) {
+      diff -= static_cast<int8_t>(NUM_SLOTS);
+    } else if (diff < -halfSlots) {
+      diff += static_cast<int8_t>(NUM_SLOTS);
     }
 
-    _stepDirPositive = (diff >= 0);
-    _stepsRemaining = (diff >= 0) ? diff : -diff;
+    uint8_t slotsToMove = static_cast<uint8_t>((diff >= 0) ? diff : -diff);
+    _rotationDurationMs = static_cast<unsigned long>(slotsToMove) * static_cast<unsigned long>(_msPerSlot);
+    _stateTimestamp = millis();
 
-#if !USE_ULN2003_28BYJ48
-    digitalWrite(PIN_STEPPER_DIR, _stepDirPositive ? HIGH : LOW);
-#endif
+    if (slotsToMove > 0) {
+      int pulseUs = (diff > 0) ? SERVO_360_CW_US : SERVO_360_CCW_US;
+      _rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      _rotorServo.writeMicroseconds(pulseUs);
+      _state = STATE_ROTATING;
 
-    _lastStepMs = millis();
-    _stateTimestamp = _lastStepMs;
-
-    if (_stepsRemaining > 0) {
-      _state = STATE_STEPPING;
-      Serial.print(F("[STEPPER] Moving "));
-      Serial.print(_stepsRemaining);
-      Serial.print(F(" steps to physical Slot "));
+      Serial.print(F("[ROTOR-360] Rotating "));
+      Serial.print(slotsToMove);
+      Serial.print(F(" slot(s) ("));
+      Serial.print(_rotationDurationMs);
+      Serial.print(F(" ms) -> Slot "));
       Serial.println(slotIdx + 1);
     } else {
-      _state = STATE_TRAY_SETTLE;
-      Serial.print(F("[STEPPER] Already aligned over Slot "));
+      _state = STATE_ROTOR_SETTLE;
+      Serial.print(F("[ROTOR-360] Already aligned on Slot "));
       Serial.println(slotIdx + 1);
     }
+
     return true;
   }
 
@@ -121,25 +152,11 @@ class DispenserControl {
     return _state != STATE_IDLE;
   }
 
-  bool isStepping() const {
-    return _state == STATE_STEPPING || _state == STATE_TRAY_SETTLE;
-  }
-
-  int8_t activeSlot() const {
-    return _activeSlot;
-  }
-
   uint8_t currentSlotNumber() const {
-    int32_t pos = _currentStepPos % static_cast<int32_t>(STEPS_PER_REVOLUTION);
-    if (pos < 0) pos += static_cast<int32_t>(STEPS_PER_REVOLUTION);
-    uint8_t idx = static_cast<uint8_t>(
-        ((pos * static_cast<int32_t>(NUM_SLOTS)) + (static_cast<int32_t>(STEPS_PER_REVOLUTION) / 2)) /
-        static_cast<int32_t>(STEPS_PER_REVOLUTION)) % NUM_SLOTS;
-    return idx + 1;
-  }
-
-  bool isIrBeamBlocked() const {
-    return _irStableBlocked;
+    if (_activeSlot >= 0 && _state == STATE_ROTATING) {
+      return static_cast<uint8_t>(_activeSlot + 1);
+    }
+    return static_cast<uint8_t>((_currentSlotIdx % NUM_SLOTS) + 1);
   }
 
   bool consumeSlotResult(uint8_t& slotIdx, bool& pillDropped) {
@@ -147,271 +164,60 @@ class DispenserControl {
       return false;
     }
     slotIdx = static_cast<uint8_t>(_activeSlot);
-    pillDropped = _pillDetected;
+    pillDropped = true; // 180° gate open/close cycle completed cleanly
 
     _activeSlot = -1;
-    _pillDetected = false;
     _state = STATE_IDLE;
     return true;
   }
 
-  void nudgeStepper(int32_t steps) {
-    if (_state != STATE_IDLE || steps == 0) {
+  /**
+   * Short manual jog pulse (+ms CW / -ms CCW) for aligning Slot 1 over the gate during setup.
+   */
+  void jogRotorMs(int32_t signedMs) {
+    if (_state != STATE_IDLE || signedMs == 0) {
       return;
     }
-    bool dirPos = (steps > 0);
-    int32_t count = dirPos ? steps : -steps;
-#if !USE_ULN2003_28BYJ48
-    digitalWrite(PIN_STEPPER_DIR, dirPos ? HIGH : LOW);
-#endif
-    for (int32_t i = 0; i < count; ++i) {
-      emitSingleStep(dirPos);
-      delay(STEP_INTERVAL_MS);
-    }
-#if USE_ULN2003_28BYJ48
-    releaseUlnCoils();
-#endif
+    int pulseUs = (signedMs > 0) ? SERVO_360_CW_US : SERVO_360_CCW_US;
+    uint32_t dur = static_cast<uint32_t>((signedMs > 0) ? signedMs : -signedMs);
+    if (dur > 5000U) dur = 5000U;
+
+    _rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+    _rotorServo.writeMicroseconds(pulseUs);
+    delay(dur);
+    _rotorServo.writeMicroseconds(SERVO_360_STOP_US);
+    delay(ROTOR_BRAKE_MS);
+    _rotorServo.detach();
   }
 
-  void zeroStepperHome() {
-    _currentStepPos = 0;
-    Serial.println(F("[STEPPER] Home calibrated: current position = Slot 1 (step 0)."));
-  }
-
-  void startAlarm() {
-    _beepActive = false;
-    _alarmActive = true;
-    _buzzerOutputHigh = true;
-    _buzzerTimestamp = millis();
-    digitalWrite(PIN_BUZZER, HIGH);
-  }
-
-  void stopAlarm() {
-    _alarmActive = false;
-    _beepActive = false;
-    _buzzerOutputHigh = false;
-    digitalWrite(PIN_BUZZER, LOW);
-  }
-
-  bool isAlarmActive() const {
-    return _alarmActive;
-  }
-
-  void beep(uint16_t durationMs = 80) {
-    if (_alarmActive || durationMs == 0) {
+  void zeroHomeSlot() {
+    if (_state != STATE_IDLE) {
       return;
     }
-    _beepActive = true;
-    _beepDurationMs = durationMs;
-    _beepTimestamp = millis();
-    _buzzerOutputHigh = true;
-    digitalWrite(PIN_BUZZER, HIGH);
+    _currentSlotIdx = 0;
+    Serial.println(F("[ROTOR-360] Calibrated current wheel position as Slot 1 (Home)."));
   }
 
  private:
-  Servo _gateServo;
-  DispenseState _state = STATE_IDLE;
+  enum State : uint8_t {
+    STATE_IDLE = 0,
+    STATE_ROTATING,
+    STATE_ROTOR_BRAKE,
+    STATE_ROTOR_SETTLE,
+    STATE_GATE_OPEN,
+    STATE_GATE_CLOSING,
+    STATE_DONE
+  };
+
+  Servo _rotorServo; // 360° continuous rotation servo (compartment wheel)
+  Servo _gateServo;  // 180° positional servo (slot open/close gate)
+
+  State _state = STATE_IDLE;
+  uint8_t _currentSlotIdx = 0;
   int8_t _activeSlot = -1;
-
-  int32_t _currentStepPos = 0;
-  int32_t _stepsRemaining = 0;
-  bool _stepDirPositive = true;
-  unsigned long _lastStepMs = 0;
-
-#if USE_ULN2003_28BYJ48
-  uint8_t _ulnPhase = 0;
-#endif
-
-  bool _pillDetected = false;
-  uint8_t _attemptCount = 0;
-  unsigned long _dropDetectedMs = 0;
+  uint16_t _msPerSlot = DEFAULT_360_MS_PER_SLOT;
+  unsigned long _rotationDurationMs = 0;
   unsigned long _stateTimestamp = 0;
-
-  bool _irLastRaw = false;
-  bool _irStableBlocked = false;
-  unsigned long _irLastChangeMs = 0;
-  unsigned long _lastIrTriggerMs = 0;
-
-  bool _alarmActive = false;
-  bool _buzzerOutputHigh = false;
-  unsigned long _buzzerTimestamp = 0;
-
-  bool _beepActive = false;
-  uint16_t _beepDurationMs = 0;
-  unsigned long _beepTimestamp = 0;
-
-  void emitSingleStep(bool dirPos) {
-#if USE_ULN2003_28BYJ48
-    static const uint8_t SEQ[4][4] = {
-      {1, 1, 0, 0},
-      {0, 1, 1, 0},
-      {0, 0, 1, 1},
-      {1, 0, 0, 1}
-    };
-    _ulnPhase = dirPos ? ((_ulnPhase + 1) & 0x03) : ((_ulnPhase + 3) & 0x03);
-    digitalWrite(PIN_ULN_IN1, SEQ[_ulnPhase][0]);
-    digitalWrite(PIN_ULN_IN2, SEQ[_ulnPhase][1]);
-    digitalWrite(PIN_ULN_IN3, SEQ[_ulnPhase][2]);
-    digitalWrite(PIN_ULN_IN4, SEQ[_ulnPhase][3]);
-#else
-    (void)dirPos;
-    digitalWrite(PIN_STEPPER_STEP, HIGH);
-    delayMicroseconds(STEP_PULSE_US);
-    digitalWrite(PIN_STEPPER_STEP, LOW);
-#endif
-  }
-
-#if USE_ULN2003_28BYJ48
-  void releaseUlnCoils() {
-    digitalWrite(PIN_ULN_IN1, LOW);
-    digitalWrite(PIN_ULN_IN2, LOW);
-    digitalWrite(PIN_ULN_IN3, LOW);
-    digitalWrite(PIN_ULN_IN4, LOW);
-  }
-#endif
-
-  void resetIrDebounce() {
-    bool blocked = (digitalRead(PIN_IR_SENSOR) == IR_ACTIVE_STATE);
-    _irLastRaw = blocked;
-    _irStableBlocked = blocked;
-    _irLastChangeMs = millis();
-  }
-
-  void updateIrSensor() {
-    bool rawBlocked = (digitalRead(PIN_IR_SENSOR) == IR_ACTIVE_STATE);
-    unsigned long nowMs = millis();
-
-    if (rawBlocked != _irLastRaw) {
-      _irLastRaw = rawBlocked;
-      _irLastChangeMs = nowMs;
-    }
-
-    if ((nowMs - _irLastChangeMs) >= IR_DEBOUNCE_MS && rawBlocked != _irStableBlocked) {
-      _irStableBlocked = rawBlocked;
-      if (_irStableBlocked &&
-          (_state == STATE_GATE_OPENING || _state == STATE_GATE_CLOSING)) {
-        if (_lastIrTriggerMs == 0 || (nowMs - _lastIrTriggerMs) >= IR_RETRIGGER_MS) {
-          _pillDetected = true;
-          _lastIrTriggerMs = nowMs;
-          if (_dropDetectedMs == 0) {
-            _dropDetectedMs = nowMs;
-          }
-          Serial.print(F("[IR] Pill drop verified from Slot "));
-          Serial.println(_activeSlot + 1);
-        }
-      }
-    }
-  }
-
-  void openGateAttempt() {
-    _dropDetectedMs = 0;
-    ++_attemptCount;
-    _gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
-    _gateServo.write(GATE_OPEN_ANGLE);
-    _stateTimestamp = millis();
-    _state = STATE_GATE_OPENING;
-
-    Serial.print(F("[GATE] Opening shutter for Slot "));
-    Serial.print(_activeSlot + 1);
-    Serial.print(F(" (attempt "));
-    Serial.print(_attemptCount);
-    Serial.println(')');
-  }
-
-  void updateMachine() {
-    if (_activeSlot < 0 || _activeSlot >= NUM_SLOTS) {
-      return;
-    }
-    unsigned long nowMs = millis();
-
-    switch (_state) {
-      case STATE_IDLE:
-      case STATE_DONE:
-        break;
-
-      case STATE_STEPPING:
-        if (_stepsRemaining <= 0) {
-#if USE_ULN2003_28BYJ48
-          releaseUlnCoils();
-#endif
-          _stateTimestamp = nowMs;
-          _state = STATE_TRAY_SETTLE;
-          break;
-        }
-        if (nowMs - _lastStepMs >= STEP_INTERVAL_MS) {
-          _lastStepMs = nowMs;
-          emitSingleStep(_stepDirPositive);
-          --_stepsRemaining;
-          if (_stepDirPositive) {
-            _currentStepPos = (_currentStepPos + 1) % STEPS_PER_REVOLUTION;
-          } else {
-            _currentStepPos = (_currentStepPos - 1 + STEPS_PER_REVOLUTION) % STEPS_PER_REVOLUTION;
-          }
-          if (_stepsRemaining == 0) {
-#if USE_ULN2003_28BYJ48
-            releaseUlnCoils();
-#endif
-            _stateTimestamp = nowMs;
-            _state = STATE_TRAY_SETTLE;
-          }
-        }
-        break;
-
-      case STATE_TRAY_SETTLE:
-        if (nowMs - _stateTimestamp >= STEPPER_SETTLE_MS) {
-          openGateAttempt();
-        }
-        break;
-
-      case STATE_GATE_OPENING: {
-        bool earlyClose = _pillDetected &&
-                          (nowMs - _dropDetectedMs >= GATE_EARLY_CLOSE_DELAY_MS);
-        bool timedOut = (nowMs - _stateTimestamp >= GATE_OPEN_DURATION_MS);
-        if (earlyClose || timedOut) {
-          _gateServo.write(GATE_CLOSED_ANGLE);
-          _stateTimestamp = nowMs;
-          _state = STATE_GATE_CLOSING;
-        }
-        break;
-      }
-
-      case STATE_GATE_CLOSING:
-        if (nowMs - _stateTimestamp >= SERVO_SETTLE_DURATION_MS) {
-          _gateServo.detach();
-          if (_pillDetected || _attemptCount >= MAX_ATTEMPTS_PER_SLOT) {
-            _state = STATE_DONE;
-          } else {
-            _stateTimestamp = nowMs;
-            _state = STATE_RETRY_WAIT;
-          }
-        }
-        break;
-
-      case STATE_RETRY_WAIT:
-        if (nowMs - _stateTimestamp >= RETRY_PAUSE_MS) {
-          openGateAttempt();
-        }
-        break;
-    }
-  }
-
-  void updateBuzzer() {
-    unsigned long nowMs = millis();
-    if (_alarmActive) {
-      unsigned long interval = _buzzerOutputHigh ? BUZZER_ON_MS : BUZZER_OFF_MS;
-      if (nowMs - _buzzerTimestamp >= interval) {
-        _buzzerOutputHigh = !_buzzerOutputHigh;
-        _buzzerTimestamp = nowMs;
-        digitalWrite(PIN_BUZZER, _buzzerOutputHigh ? HIGH : LOW);
-      }
-      return;
-    }
-    if (_beepActive && (nowMs - _beepTimestamp >= _beepDurationMs)) {
-      _beepActive = false;
-      _buzzerOutputHigh = false;
-      digitalWrite(PIN_BUZZER, LOW);
-    }
-  }
 };
 
 #endif  // DISPENSER_CONTROL_H

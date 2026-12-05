@@ -75,17 +75,21 @@ class FirebaseClient {
       Serial.println(F("[WIFI] Disconnected — offline DS3231 RTC alarms in EEPROM remain active."));
     }
 
-    // Never stall stepper/servo/IR timing while dispensing
+    // Never interrupt active servo timing while rotating or opening the slot gate
     if (!connected || !isFirebaseConfigured() || _dispenser->isBusy()) {
       return;
     }
 
+    if (_scheduler->consumeImmediateTelemetryFlag()) {
+      _forceSync = true;
+    }
+
     unsigned long nowMs = millis();
 
-    // 1. Flush any IR-verified offline/online drop events first so app analytics stay exact
+    // 1. Flush dispense events immediately so MediKit Android App displays real-time drops
     ReminderScheduler::PendingHistoryEvent ev{};
     if (!_keyRevoked && _scheduler->peekPendingEvent(ev)) {
-      if (nowMs - _lastPushMs >= 4000UL) {
+      if (nowMs - _lastPushMs >= 800UL) {
         _lastPushMs = nowMs;
         if (pushHistoryAndStock(ev)) {
           _scheduler->popPendingEvent();

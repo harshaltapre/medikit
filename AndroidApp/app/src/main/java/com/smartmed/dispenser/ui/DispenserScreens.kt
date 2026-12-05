@@ -859,7 +859,7 @@ private fun HomeDashboardScreen(
                     ) {
                         AnalyticsMiniPill("Given", "${state.analytics.totalGiven}", Modifier.weight(1f))
                         AnalyticsMiniPill("Remaining", "${state.analytics.totalRemaining}/12", Modifier.weight(1f))
-                        AnalyticsMiniPill("Verified", "${state.analytics.adherencePercent}%", Modifier.weight(1f))
+                        AnalyticsMiniPill("Success", "${state.analytics.adherencePercent}%", Modifier.weight(1f))
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -1333,7 +1333,7 @@ private fun HomeDashboardScreen(
             item {
                 Surface(shape = RoundedCornerShape(24.dp), color = SoftCard, modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "No pills dropped yet. Verified RTC alarm drops and manual drops appear here.",
+                        text = "No pills dropped yet. Real-time RTC alarm drops and manual drops appear here.",
                         color = InkMuted,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp)
@@ -2802,19 +2802,24 @@ private fun SettingsHardwareScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "Live Hardware Telemetry",
+                                text = "Real-Time Hardware Display (360° + 180° Servos)",
                                 color = ForestTeal,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "Wheel Position: Slot ${state.deviceStatus.currentSlot}/12  ·  State: ${state.deviceStatus.dispensingState}",
+                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/12  ·  180° Gate: ${state.deviceStatus.dispensingState}",
                                 color = InkDark,
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "ESP EEPROM Alarms: ${state.deviceStatus.syncedAlarmCount} saved" +
-                                    if (state.deviceStatus.wifiRssi != 0) "  ·  Wi-Fi: ${state.deviceStatus.wifiRssi} dBm" else "",
+                                text = "RTC Clock: ${state.deviceStatus.rtcTime.ifBlank { "Waiting for sync" }}",
+                                color = InkDark,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = "ESP EEPROM Alarms: ${state.deviceStatus.syncedAlarmCount} saved  ·  Power: Li-ion + TP4056" +
+                                    if (state.deviceStatus.wifiRssi != 0) "  ·  ${state.deviceStatus.wifiRssi} dBm" else "",
                                 color = InkMuted,
                                 fontSize = 11.sp
                             )

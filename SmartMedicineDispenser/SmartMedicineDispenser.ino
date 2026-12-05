@@ -1,69 +1,13 @@
 #include <Arduino.h>
 #include "config.h"
 #include "rtc_manager.h"
-#include "lcd_manager.h"
 #include "dispenser_control.h"
 #include "reminder_scheduler.h"
 #include "firebase_client.h"
 
 namespace {
 
-#if !USE_ULN2003_28BYJ48
-struct DebouncedButton {
-  uint8_t pin;
-  bool lastRaw;
-  bool stableState;
-  unsigned long lastChangeMs;
-  unsigned long pressedSinceMs;
-  bool longPressHandled;
-
-  void init(uint8_t inputPin) {
-    pin = inputPin;
-    pinMode(pin, INPUT_PULLUP);
-    resetSample();
-  }
-
-  void resetSample() {
-    bool current = (digitalRead(pin) == HIGH);
-    lastRaw = current;
-    stableState = current;
-    lastChangeMs = millis();
-    pressedSinceMs = current ? 0 : millis();
-    longPressHandled = false;
-  }
-
-  void poll(bool& fellEdge, bool& roseEdge) {
-    fellEdge = false;
-    roseEdge = false;
-    bool raw = (digitalRead(pin) == HIGH);
-    unsigned long nowMs = millis();
-
-    if (raw != lastRaw) {
-      lastRaw = raw;
-      lastChangeMs = nowMs;
-    }
-
-    if ((nowMs - lastChangeMs) >= BTN_DEBOUNCE_MS && raw != stableState) {
-      stableState = raw;
-      if (!stableState) {
-        pressedSinceMs = nowMs;
-        longPressHandled = false;
-        fellEdge = true;
-      } else {
-        roseEdge = true;
-      }
-    }
-  }
-
-  bool isPressed() const { return !stableState; }
-};
-
-DebouncedButton btnAck;
-bool buttonsArmed = false;
-#endif
-
 RtcManager rtcManager;
-LcdManager lcdManager;
 DispenserControl dispenser;
 ReminderScheduler scheduler;
 FirebaseClient firebaseClient;
@@ -72,29 +16,27 @@ char serialLine[96];
 size_t serialLen = 0;
 
 void printHelp() {
-  Serial.println(F("\n--- MediKit 12-Slot (3 Meds x 4 Pills) Commands ---"));
+  Serial.println(F("\n--- MediKit Dual-Servo (360° + 180°) + RTC Commands ---"));
   Serial.println(F("  HELP                        Show commands"));
-  Serial.println(F("  STATUS                      Print RTC, Wi-Fi, 12 slots & alarms"));
-  Serial.println(F("  DROP <med 1..3> [qty 1..4]  Dispense next filled slot(s) of Medicine"));
-  Serial.println(F("  SLOT <1..12>                Directly test physical Slot 1..12"));
-  Serial.println(F("  LOAD <med 1..3> <0..4>      Set loaded pill slots for a Medicine"));
-  Serial.println(F("  STEP <+/-steps>             Nudge stepper for wheel alignment"));
-  Serial.println(F("  HOME                        Calibrate current position as Slot 1"));
+  Serial.println(F("  STATUS                      Print RTC, Wi-Fi, servos, 12 slots & alarms"));
   Serial.println(F("  APIKEY <SMD-...>            Save MediKit permanent API key in EEPROM"));
-  Serial.println(F("  SYNC                        Sync immediately with Firebase RTDB"));
+  Serial.println(F("  DROP <med 1..3> [qty 1..4]  Dispense next filled slot(s) of Medicine"));
+  Serial.println(F("  SLOT <1..12>                Rotate 360° servo to Slot & cycle 180° gate"));
+  Serial.println(F("  LOAD <med 1..3> <0..4>      Set loaded pill slots for a Medicine"));
+  Serial.println(F("  JOG <+/-ms>                 Jog 360° servo (+/-ms) to align Slot 1"));
+  Serial.println(F("  TUNE <ms_per_slot>          Save 360° servo ms-per-slot (30°) in EEPROM"));
+  Serial.println(F("  HOME                        Calibrate current wheel position as Slot 1"));
+  Serial.println(F("  SYNC                        Sync immediately with MediKit Android App"));
   Serial.println(F("  RESET                       Clear today's triggered alarm flags"));
   Serial.println(F("  SET YYYY-MM-DD HH:MM:SS     Set DS3231 RTC date & time"));
-  Serial.println(F("---------------------------------------------------\n"));
+  Serial.println(F("-------------------------------------------------------\n"));
 }
 
 void printStatus() {
-  Serial.println(F("\n=== MediKit 12-Slot Dispenser Status ==="));
-  Serial.print(F("Driver      : "));
-#if USE_ULN2003_28BYJ48
-  Serial.println(F("28BYJ-48 + ULN2003 (5V, 4-wire)"));
-#else
-  Serial.println(F("NEMA 17 + A4988 (STEP/DIR)"));
-#endif
+  Serial.println(F("\n=== MediKit Dual-Servo Smart Dispenser Status ==="));
+  Serial.println(F("Hardware    : NodeMCU ESP8266 + 360° Rotor Servo + 180° Gate Servo"));
+  Serial.println(F("Power       : 3.7V Li-ion Cell + TP4056 Charging Module"));
+  Serial.println(F("Display     : Real-Time MediKit Android App (API-Key RTDB)"));
 
   Serial.print(F("RTC Health  : "));
   Serial.println(rtcManager.isHealthy() ? F("OK") : F("ERROR"));
@@ -113,7 +55,7 @@ void printStatus() {
     Serial.print(WiFi.localIP());
     Serial.println(')');
   } else {
-    Serial.println(F("Offline (RTC active)"));
+    Serial.println(F("Offline (DS3231 RTC + Battery Active)"));
   }
 
   Serial.print(F("API Key     : "));
@@ -125,9 +67,10 @@ void printStatus() {
   Serial.print(F("Device ID   : "));
   Serial.println(DEVICE_ID);
   Serial.print(F("Wheel Slot  : Slot "));
-  Serial.println(dispenser.currentSlotNumber());
-  Serial.print(F("IR Sensor   : "));
-  Serial.println(dispenser.isIrBeamBlocked() ? F("BLOCKED") : F("Clear"));
+  Serial.print(dispenser.currentSlotNumber());
+  Serial.print(F("  (360° Tune = "));
+  Serial.print(scheduler.servoMsPerSlot());
+  Serial.println(F(" ms/slot)"));
   Serial.print(F("State       : "));
   Serial.println(scheduler.dispensingStatusString());
   Serial.print(F("Slot Mask   : 0x"));
@@ -173,7 +116,7 @@ void printStatus() {
              static_cast<unsigned>(a.skipCount));
     Serial.println(line);
   }
-  Serial.println(F("========================================\n"));
+  Serial.println(F("=================================================\n"));
 }
 
 void handleSetTime(const char* args) {
@@ -190,7 +133,7 @@ void handleSetTime(const char* args) {
   }
   if (rtcManager.setDateTime(dt)) {
     Serial.println(F("[CMD] DS3231 RTC updated."));
-    lcdManager.showToast("RTC Time Set!", "Clock Updated", 1800UL);
+    firebaseClient.requestImmediateSync();
   } else {
     Serial.println(F("[CMD] RTC update failed."));
   }
@@ -210,10 +153,11 @@ void processSerialCommand(char* cmd) {
   } else if (strcasecmp(cmd, "STATUS") == 0) {
     printStatus();
   } else if (strcasecmp(cmd, "HOME") == 0) {
-    dispenser.zeroStepperHome();
+    dispenser.zeroHomeSlot();
+    firebaseClient.requestImmediateSync();
   } else if (strcasecmp(cmd, "SYNC") == 0) {
     firebaseClient.requestImmediateSync();
-    Serial.println(F("[CMD] Immediate Firebase RTDB sync requested."));
+    Serial.println(F("[CMD] Immediate real-time sync requested."));
   } else if (strcasecmp(cmd, "RESET") == 0) {
     scheduler.resetTodayFlags();
   } else if (strncasecmp(cmd, "DROP", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
@@ -236,6 +180,7 @@ void processSerialCommand(char* cmd) {
     if (sscanf(cmd + 5, "%d %d", &med, &qty) == 2 &&
         med >= 1 && med <= NUM_MEDICINES && qty >= 0 && qty <= SLOTS_PER_MEDICINE) {
       scheduler.setMedicineLoadedLocal(static_cast<uint8_t>(med - 1), static_cast<uint8_t>(qty));
+      firebaseClient.requestImmediateSync();
       printStatus();
     } else {
       Serial.println(F("[CMD] Usage: LOAD <med 1..3> <0..4>"));
@@ -245,12 +190,20 @@ void processSerialCommand(char* cmd) {
     while (*keyArg == ' ' || *keyArg == '\t') ++keyArg;
     if (scheduler.setApiKey(keyArg)) {
       firebaseClient.requestImmediateSync();
-      lcdManager.showToast("API Key Saved!", "Syncing Cloud...", 1800UL);
     } else {
       Serial.println(F("[CMD] Usage: APIKEY SMD-XXXXXXXXXXXXXXXXXXXX"));
     }
-  } else if (strncasecmp(cmd, "STEP", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
-    dispenser.nudgeStepper(static_cast<int32_t>(atol(cmd + 5)));
+  } else if (strncasecmp(cmd, "JOG", 3) == 0 && (cmd[3] == ' ' || cmd[3] == '\t')) {
+    dispenser.jogRotorMs(static_cast<int32_t>(atol(cmd + 4)));
+  } else if (strncasecmp(cmd, "TUNE", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
+    int ms = atoi(cmd + 5);
+    if (ms >= 30 && ms <= 2000 && scheduler.setServoMsPerSlot(static_cast<uint16_t>(ms))) {
+      Serial.print(F("[EEPROM] Saved 360° servo slot time = "));
+      Serial.print(ms);
+      Serial.println(F(" ms/slot"));
+    } else {
+      Serial.println(F("[CMD] Usage: TUNE <30..2000 ms>"));
+    }
   } else if (strncasecmp(cmd, "SET", 3) == 0 && (cmd[3] == ' ' || cmd[3] == '\t')) {
     handleSetTime(cmd + 4);
   } else {
@@ -275,62 +228,26 @@ void pollSerial() {
   }
 }
 
-void pollButtons() {
-#if !USE_ULN2003_28BYJ48
-  if (!buttonsArmed) {
-    if (millis() >= BTN_BOOT_GUARD_MS) {
-      btnAck.resetSample();
-      buttonsArmed = true;
-    }
-    return;
-  }
-  bool fell = false, rose = false;
-  btnAck.poll(fell, rose);
-  if (btnAck.isPressed() && !btnAck.longPressHandled &&
-      (millis() - btnAck.pressedSinceMs >= BTN_LONG_PRESS_MS)) {
-    btnAck.longPressHandled = true;
-    scheduler.resetTodayFlags();
-    dispenser.beep(150);
-    return;
-  }
-  if (rose && !btnAck.longPressHandled) {
-    if (!scheduler.acknowledgeReminder()) {
-      firebaseClient.requestImmediateSync();
-    }
-  }
-#endif
-}
-
 }  // namespace
 
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200);
-  Serial.println(F("\nMediKit 12-Slot (3 Meds x 4 Pills) Smart Dispenser Starting..."));
-
-  lcdManager.begin();
-  lcdManager.showStartupBanner();
+  Serial.println(F("\nMediKit Dual-Servo (360° + 180°) + RTC Smart Dispenser Starting..."));
 
   rtcManager.begin();
   dispenser.begin();
-  scheduler.begin(rtcManager, dispenser, lcdManager);
+  scheduler.begin(rtcManager, dispenser);
   firebaseClient.begin(rtcManager, dispenser, scheduler);
 
-#if !USE_ULN2003_28BYJ48
-  btnAck.init(PIN_BTN_ACK);
-#endif
-
-  delay(800);
   printHelp();
   printStatus();
 }
 
 void loop() {
+  pollSerial();
   rtcManager.update();
-  lcdManager.update();
   dispenser.update();
   scheduler.update();
   firebaseClient.update();
-  pollButtons();
-  pollSerial();
 }

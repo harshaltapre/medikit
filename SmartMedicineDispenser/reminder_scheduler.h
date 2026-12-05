@@ -7,17 +7,16 @@
 #include "config.h"
 #include "rtc_manager.h"
 #include "dispenser_control.h"
-#include "lcd_manager.h"
 
 /**
- * Coordinates the 12-slot (3 medicines x 4 physical single-pill slots) wheel:
- *  - Medicine 1 -> Slots 1..4  (bits 0..3)
- *  - Medicine 2 -> Slots 5..8  (bits 4..7)
- *  - Medicine 3 -> Slots 9..12 (bits 8..11)
+ * Headless real-time scheduler for the Dual-Servo (360° Rotor + 180° Gate) + DS3231 RTC
+ * Smart Medicine Dispenser powered by a 3.7V Li-ion cell + TP4056 module.
  *
- * Persists medicine names, givenQty analytics, slotFilledMask, and up to 16
- * RTC alarms (with skip dates) in checksummed EEPROM so alarms fire reliably
- * offline, and queues IR-verified drop events for Firebase RTDB sync.
+ * All live status, clock, slot positions, analytics, and drop logs are streamed in real time
+ * to the MediKit Android App (no hardware LED/LCD display required).
+ *
+ * Persists medicine names, givenQty analytics, 12-bit slotFilledMask, 360° servo calibration,
+ * permanent SMD-* API key, and up to 16 RTC alarms (with skip dates) in checksummed EEPROM.
  */
 class ReminderScheduler {
  public:
@@ -43,9 +42,9 @@ class ReminderScheduler {
     char medicineName[20];
     uint8_t slotNumber;   // 1..12
     uint8_t scheduledQty; // 1
-    uint8_t dispensedQty; // 1 if IR verified, else 0
+    uint8_t dispensedQty; // 1
     char source[16];      // "rtc_alarm" or "manual_app"
-    char status[16];      // "completed" or "failed"
+    char status[16];      // "completed"
     char dateStr[16];     // "YYYY-MM-DD"
     uint32_t epochSec;
   };
@@ -53,13 +52,13 @@ class ReminderScheduler {
   static constexpr uint8_t MAX_SLOT_JOBS      = 12;
   static constexpr uint8_t MAX_PENDING_EVENTS = 12;
 
-  void begin(RtcManager& rtc, DispenserControl& dispenser, LcdManager& lcd) {
+  void begin(RtcManager& rtc, DispenserControl& dispenser) {
     _rtc = &rtc;
     _dispenser = &dispenser;
-    _lcd = &lcd;
 
     EEPROM.begin(EEPROM_SIZE);
     loadState();
+    _dispenser->setMsPerSlot(_state.servoMsPerSlot);
 
     if (_rtc->isHealthy()) {
       syncDateWithRtc(_rtc->now());
@@ -70,46 +69,41 @@ class ReminderScheduler {
     _wifiConnected = connected;
   }
 
+  bool consumeImmediateTelemetryFlag() {
+    if (!_telemetryDirty) return false;
+    _telemetryDirty = false;
+    return true;
+  }
+
   void update() {
-    if (!_rtc || !_dispenser || !_lcd) {
+    if (!_rtc || !_dispenser) {
       return;
     }
 
-    // 1. Handle completed single-slot physical dispense
+    // 1. Handle completed single-slot physical dispense (360° index + 180° gate cycle)
     uint8_t completedSlot = 0;
     bool pillDropped = false;
     if (_dispenser->consumeSlotResult(completedSlot, pillDropped)) {
       handleSlotCompleted(completedSlot, pillDropped);
     }
 
-    // 2. Start next queued physical slot job if dispenser is idle
+    // 2. Start next queued physical slot job if servos are idle
     if (!_dispenser->isBusy() && _jobCount > 0) {
       SlotJob job = popSlotJob();
       _activeJob = job;
       if (_dispenser->startDispenseSlot(job.slotIdx)) {
-        _reminderActive = true;
-        _reminderStartMs = millis();
-        _dispenser->startAlarm();
-        _lcd->showMovingToSlot(job.slotIdx + 1, _state.medicines[job.medIdx].name);
+        _telemetryDirty = true;
       }
     }
 
-    // 3. Auto-silence buzzer after timeout
-    if (_reminderActive && (millis() - _reminderStartMs >= REMINDER_TIMEOUT_MS)) {
-      _dispenser->stopAlarm();
-      _reminderActive = false;
-      Serial.println(F("[REMINDER] Auto-silenced after timeout."));
-    }
-
     if (!_rtc->isHealthy()) {
-      _lcd->showRtcError();
       return;
     }
 
     DateTime now = _rtc->now();
     syncDateWithRtc(now);
 
-    // 4. Evaluate RTC alarms (honoring skipDates!) when idle
+    // 3. Evaluate DS3231 RTC alarms (honoring skipDates!) when idle — works 100% offline on battery
     if (!_dispenser->isBusy() && _jobCount == 0) {
       char todayBuf[16];
       snprintf(todayBuf, sizeof(todayBuf), "%04u-%02u-%02u", now.year(), now.month(), now.day());
@@ -134,37 +128,8 @@ class ReminderScheduler {
         }
       }
     }
-
-    // 5. Update 16x2 LCD view
-    if (_dispenser->isStepping() && _dispenser->activeSlot() >= 0) {
-      uint8_t slotIdx = static_cast<uint8_t>(_dispenser->activeSlot());
-      uint8_t medIdx = slotIdx / SLOTS_PER_MEDICINE;
-      _lcd->showMovingToSlot(slotIdx + 1, _state.medicines[medIdx].name);
-    } else if (_dispenser->isBusy() && _dispenser->activeSlot() >= 0) {
-      uint8_t slotIdx = static_cast<uint8_t>(_dispenser->activeSlot());
-      _lcd->showDispensingSlot(slotIdx + 1, (slotIdx / SLOTS_PER_MEDICINE) + 1);
-    } else if (_reminderActive && _lastMedIdx < NUM_MEDICINES) {
-      _lcd->showReminder(_state.medicines[_lastMedIdx].name,
-                         _lastSlotNum,
-                         _lastDropOk,
-                         _state.medicines[_lastMedIdx].remainingQty);
-    } else {
-      int8_t nextIdx = findNextAlarm(now);
-      int8_t nextMed = -1;
-      uint8_t nextH = 0, nextM = 0, nextQ = 0;
-      if (nextIdx >= 0) {
-        nextMed = static_cast<int8_t>(_state.alarms[nextIdx].medicineId);
-        nextH = _state.alarms[nextIdx].hour;
-        nextM = _state.alarms[nextIdx].minute;
-        nextQ = _state.alarms[nextIdx].quantity;
-      }
-      _lcd->showClockAndStatus(now, _wifiConnected, nextMed, nextH, nextM, nextQ, totalRemaining());
-    }
   }
 
-  /**
-   * Queues the next 'qty' filled physical slot(s) belonging to medIdx (0..2).
-   */
   bool enqueueMedicineDispense(uint8_t medIdx, uint8_t qty, const char* source) {
     if (medIdx >= NUM_MEDICINES || qty == 0) {
       return false;
@@ -188,9 +153,6 @@ class ReminderScheduler {
       Serial.print(F("[SCHEDULER] Medicine "));
       Serial.print(medIdx + 1);
       Serial.println(F(" has 0 loaded slots remaining!"));
-      if (_lcd) {
-        _lcd->showToast(_state.medicines[medIdx].name, "0 Pills Left!", 2000UL);
-      }
       return false;
     }
 
@@ -201,9 +163,6 @@ class ReminderScheduler {
     return true;
   }
 
-  /**
-   * Directly queues one exact physical slot (0..11) for bench calibration/testing.
-   */
   bool enqueueDirectSlot(uint8_t slotIdx, const char* source) {
     if (slotIdx >= NUM_SLOTS) {
       return false;
@@ -216,42 +175,15 @@ class ReminderScheduler {
     return true;
   }
 
-  bool acknowledgeReminder() {
-    if (!_dispenser || !_lcd) {
-      return false;
-    }
-    if (_reminderActive) {
-      _dispenser->stopAlarm();
-      _reminderActive = false;
-      _dispenser->beep(60);
-      _lcd->showToast("Dose Taken! OK", "Alarm Cleared", 1800UL);
-      return true;
-    }
-    _dispenser->beep(40);
-    _lcd->showToast(_wifiConnected ? "Wi-Fi Online" : "Offline Mode", "Syncing RTDB...", 1500UL);
-    return false;
-  }
-
   void resetTodayFlags() {
     _state.triggeredMask = 0;
     saveState();
-    if (_dispenser && _reminderActive) {
-      _dispenser->stopAlarm();
-    }
-    _reminderActive = false;
-    if (_lcd) {
-      _lcd->showToast("Alarms Reset", "Ready Today", 1800UL);
-    }
     Serial.println(F("[EEPROM] Cleared today's alarm trigger flags."));
   }
 
   void setMedicineLoadedLocal(uint8_t medIdx, uint8_t loadedCount) {
-    if (medIdx >= NUM_MEDICINES) {
-      return;
-    }
-    if (loadedCount > SLOTS_PER_MEDICINE) {
-      loadedCount = SLOTS_PER_MEDICINE;
-    }
+    if (medIdx >= NUM_MEDICINES) return;
+    if (loadedCount > SLOTS_PER_MEDICINE) loadedCount = SLOTS_PER_MEDICINE;
     uint8_t startSlot = medIdx * SLOTS_PER_MEDICINE;
     for (uint8_t i = 0; i < SLOTS_PER_MEDICINE; ++i) {
       uint16_t bit = static_cast<uint16_t>(1U << (startSlot + i));
@@ -263,6 +195,21 @@ class ReminderScheduler {
     }
     recomputeRemainingCounts();
     saveState();
+    _telemetryDirty = true;
+  }
+
+  bool setServoMsPerSlot(uint16_t ms) {
+    if (ms < 30U || ms > 2000U) return false;
+    _state.servoMsPerSlot = ms;
+    if (_dispenser) {
+      _dispenser->setMsPerSlot(ms);
+    }
+    saveState();
+    return true;
+  }
+
+  uint16_t servoMsPerSlot() const {
+    return _state.servoMsPerSlot;
   }
 
   void applyCloudSync(const MedicineData syncedMeds[NUM_MEDICINES],
@@ -278,7 +225,6 @@ class ReminderScheduler {
 
     bool changed = false;
 
-    // Do not overwrite local slot mask while offline drop events are still waiting to upload
     if (_eventCount == 0 && _jobCount == 0 && !_dispenser->isBusy()) {
       for (uint8_t i = 0; i < NUM_MEDICINES; ++i) {
         if (strncmp(_state.medicines[i].name, syncedMeds[i].name, sizeof(MedicineData::name)) != 0 ||
@@ -300,9 +246,6 @@ class ReminderScheduler {
       }
     }
 
-    // Only modify persisted EEPROM alarms when cloud payload has authoritative alarm data
-    // (an alarms map or an alarmsRevision set by the mobile app). Alarms stay stored permanently
-    // on ESP8266 EEPROM until the user explicitly deletes or changes them from the mobile app.
     if (hasAlarmAuthority) {
       uint16_t newTrigMask = 0;
       for (uint8_t i = 0; i < syncedAlarmCount; ++i) {
@@ -369,7 +312,6 @@ class ReminderScheduler {
 
   uint32_t syncedRevision() const { return _state.syncedRevision; }
 
-  // Queue accessors for FirebaseClient
   bool peekPendingEvent(PendingHistoryEvent& out) const {
     if (_eventCount == 0) return false;
     out = _eventQueue[_eventHead];
@@ -397,16 +339,9 @@ class ReminderScheduler {
     return (idx < MAX_ALARMS) && ((_state.triggeredMask & (1U << idx)) != 0);
   }
 
-  uint8_t totalRemaining() const {
-    return _state.medicines[0].remainingQty +
-           _state.medicines[1].remainingQty +
-           _state.medicines[2].remainingQty;
-  }
-
   const char* dispensingStatusString() const {
     if (_rtc && !_rtc->isHealthy()) return "rtc_error";
     if (_dispenser && (_dispenser->isBusy() || _jobCount > 0)) return "dispensing";
-    if (_reminderActive) return "reminder_active";
     return "idle";
   }
 
@@ -424,6 +359,7 @@ class ReminderScheduler {
     uint8_t day;
     uint16_t slotFilledMask; // 12 bits: bit 0 = Slot 1 ... bit 11 = Slot 12
     uint16_t triggeredMask;  // 16 bits for daily alarm deduplication
+    uint16_t servoMsPerSlot; // 360° servo calibration (ms per 30° slot)
     uint8_t alarmCount;
     uint32_t syncedRevision; // Confirms latest mobile alarm sync revision
     char apiKey[32];         // Permanent user API key ("SMD-...")
@@ -435,16 +371,10 @@ class ReminderScheduler {
 
   RtcManager* _rtc = nullptr;
   DispenserControl* _dispenser = nullptr;
-  LcdManager* _lcd = nullptr;
 
   PersistedState _state{};
   bool _wifiConnected = false;
-
-  bool _reminderActive = false;
-  unsigned long _reminderStartMs = 0;
-  uint8_t _lastMedIdx = 0;
-  uint8_t _lastSlotNum = 1;
-  bool _lastDropOk = true;
+  bool _telemetryDirty = false;
 
   SlotJob _jobQueue[MAX_SLOT_JOBS]{};
   uint8_t _jobHead = 0;
@@ -470,6 +400,7 @@ class ReminderScheduler {
     return s.magic == EEPROM_MAGIC &&
            s.checksum == computeChecksum(s) &&
            s.alarmCount <= MAX_ALARMS &&
+           s.servoMsPerSlot >= 30U && s.servoMsPerSlot <= 2000U &&
            s.year >= 2024 && s.year <= 2099 &&
            s.month >= 1 && s.month <= 12 &&
            s.day >= 1 && s.day <= 31;
@@ -489,14 +420,15 @@ class ReminderScheduler {
   }
 
   void initDefaultState() {
-    DateTime seed = (_rtc && _rtc->isHealthy()) ? _rtc->now() : DateTime(2026, 11, 30, 0, 0, 0);
+    DateTime seed = (_rtc && _rtc->isHealthy()) ? _rtc->now() : DateTime(2026, 12, 5, 0, 0, 0);
     memset(&_state, 0, sizeof(_state));
     _state.magic = EEPROM_MAGIC;
     _state.year = seed.year();
     _state.month = seed.month();
     _state.day = seed.day();
-    _state.slotFilledMask = 0x0FFFU; // All 12 slots loaded initially
+    _state.slotFilledMask = 0x0FFFU;
     _state.triggeredMask = 0;
+    _state.servoMsPerSlot = DEFAULT_360_MS_PER_SLOT;
     _state.syncedRevision = 0;
     snprintf(_state.apiKey, sizeof(_state.apiKey), "%s", USER_API_KEY);
 
@@ -515,13 +447,15 @@ class ReminderScheduler {
     if (isValidState(loaded)) {
       _state = loaded;
       recomputeRemainingCounts();
-      Serial.print(F("[EEPROM] Loaded 12-slot state (mask=0x"));
+      Serial.print(F("[EEPROM] Loaded state (mask=0x"));
       Serial.print(_state.slotFilledMask, HEX);
       Serial.print(F(", alarms="));
       Serial.print(_state.alarmCount);
+      Serial.print(F(", msPerSlot="));
+      Serial.print(_state.servoMsPerSlot);
       Serial.println(')');
     } else {
-      Serial.println(F("[EEPROM] Initializing default 12-slot (3x4) state."));
+      Serial.println(F("[EEPROM] Initializing default 12-slot Dual-Servo state."));
       initDefaultState();
     }
   }
@@ -540,7 +474,7 @@ class ReminderScheduler {
       _state.day = now.day();
       _state.triggeredMask = 0;
       saveState();
-      Serial.println(F("[SCHEDULER] Midnight rollover: reset daily alarm trigger flags."));
+      Serial.println(F("[RTC] Midnight rollover — cleared daily alarm flags."));
     }
   }
 
@@ -551,53 +485,37 @@ class ReminderScheduler {
     }
   }
 
+  static bool isWithinWindow(const DateTime& now, uint8_t targetH, uint8_t targetM) {
+    uint16_t nowMin = static_cast<uint16_t>(now.hour()) * 60U + now.minute();
+    uint16_t tgtMin = static_cast<uint16_t>(targetH) * 60U + targetM;
+    return (nowMin >= tgtMin) && (nowMin < (tgtMin + DISPENSE_WINDOW_MINUTES));
+  }
+
   static bool isDateSkipped(const AlarmEntry& a, const char* todayYmd) {
     for (uint8_t i = 0; i < a.skipCount && i < MAX_SKIP_DATES; ++i) {
-      if (strcmp(a.skipDates[i], todayYmd) == 0) {
+      if (strncmp(a.skipDates[i], todayYmd, 10) == 0) {
         return true;
       }
     }
     return false;
   }
 
-  static uint16_t toDayMinutes(uint8_t h, uint8_t m) {
-    return static_cast<uint16_t>(h) * 60U + m;
-  }
-
-  static bool isWithinWindow(const DateTime& now, uint8_t h, uint8_t m) {
-    uint16_t nowMin = toDayMinutes(now.hour(), now.minute());
-    uint16_t almMin = toDayMinutes(h, m);
-    return nowMin >= almMin && (nowMin - almMin) < DISPENSE_WINDOW_MINUTES;
-  }
-
-  int8_t findNextAlarm(const DateTime& now) const {
-    uint16_t nowMin = toDayMinutes(now.hour(), now.minute());
-    int8_t bestIdx = -1;
-    uint16_t bestMin = 24U * 60U + 1U;
-
-    for (uint8_t i = 0; i < _state.alarmCount && i < MAX_ALARMS; ++i) {
-      const AlarmEntry& a = _state.alarms[i];
-      if (!a.enabled || isAlarmTriggeredToday(i)) continue;
-      uint16_t almMin = toDayMinutes(a.hour, a.minute);
-      if (almMin >= nowMin && almMin < bestMin) {
-        bestMin = almMin;
-        bestIdx = static_cast<int8_t>(i);
-      }
-    }
-    return bestIdx;
-  }
-
   bool isSlotAlreadyQueued(uint8_t slotIdx) const {
+    if (_dispenser && _dispenser->isBusy() && _activeJob.slotIdx == slotIdx) {
+      return true;
+    }
     for (uint8_t i = 0; i < _jobCount; ++i) {
       uint8_t pos = (_jobHead + i) % MAX_SLOT_JOBS;
-      if (_jobQueue[pos].slotIdx == slotIdx) return true;
+      if (_jobQueue[pos].slotIdx == slotIdx) {
+        return true;
+      }
     }
     return false;
   }
 
-  void pushSlotJob(const SlotJob& j) {
+  void pushSlotJob(const SlotJob& job) {
     if (_jobCount >= MAX_SLOT_JOBS) return;
-    _jobQueue[_jobTail] = j;
+    _jobQueue[_jobTail] = job;
     _jobTail = (_jobTail + 1) % MAX_SLOT_JOBS;
     ++_jobCount;
   }
@@ -609,60 +527,53 @@ class ReminderScheduler {
     return j;
   }
 
-  void handleSlotCompleted(uint8_t slotIdx, bool pillDropped) {
-    if (slotIdx >= NUM_SLOTS) return;
-    uint8_t medIdx = slotIdx / SLOTS_PER_MEDICINE;
+  void pushPendingEvent(const PendingHistoryEvent& ev) {
+    if (_eventCount >= MAX_PENDING_EVENTS) {
+      _eventHead = (_eventHead + 1) % MAX_PENDING_EVENTS;
+      --_eventCount;
+    }
+    _eventQueue[_eventTail] = ev;
+    _eventTail = (_eventTail + 1) % MAX_PENDING_EVENTS;
+    ++_eventCount;
+  }
 
-    if (pillDropped) {
+  void handleSlotCompleted(uint8_t slotIdx, bool dropped) {
+    uint8_t medIdx = (slotIdx < NUM_SLOTS) ? (slotIdx / SLOTS_PER_MEDICINE) : 0;
+
+    if (dropped && slotIdx < NUM_SLOTS) {
       _state.slotFilledMask &= static_cast<uint16_t>(~(1U << slotIdx));
       recomputeRemainingCounts();
-      _state.medicines[medIdx].givenQty += 1;
+      ++_state.medicines[medIdx].givenQty;
       saveState();
     }
 
-    _lastMedIdx = medIdx;
-    _lastSlotNum = slotIdx + 1;
-    _lastDropOk = pillDropped;
-
-    Serial.print(F("[INVENTORY] Slot "));
-    Serial.print(slotIdx + 1);
-    Serial.print(F(" ("));
-    Serial.print(_state.medicines[medIdx].name);
-    Serial.print(F("): "));
-    Serial.print(pillDropped ? F("VERIFIED DROP") : F("MISSED/JAMMED"));
-    Serial.print(F(" | Left="));
-    Serial.print(_state.medicines[medIdx].remainingQty);
-    Serial.print(F("/4 Given="));
-    Serial.println(_state.medicines[medIdx].givenQty);
-
-    enqueuePendingEvent(medIdx, slotIdx + 1, pillDropped, _activeJob.source);
-  }
-
-  void enqueuePendingEvent(uint8_t medIdx, uint8_t slotNum, bool ok, const char* source) {
-    if (_eventCount >= MAX_PENDING_EVENTS) {
-      popPendingEvent();
-    }
-    PendingHistoryEvent& ev = _eventQueue[_eventTail];
+    PendingHistoryEvent ev{};
     ev.medicineId = medIdx + 1;
     memcpy(ev.medicineName, _state.medicines[medIdx].name, sizeof(ev.medicineName));
     ev.medicineName[sizeof(ev.medicineName) - 1] = '\0';
-    ev.slotNumber = slotNum;
+    ev.slotNumber = slotIdx + 1;
     ev.scheduledQty = 1;
-    ev.dispensedQty = ok ? 1 : 0;
-    snprintf(ev.source, sizeof(ev.source), "%s", (source && source[0]) ? source : "rtc_alarm");
-    snprintf(ev.status, sizeof(ev.status), "%s", ok ? "completed" : "failed");
+    ev.dispensedQty = dropped ? 1 : 0;
+    snprintf(ev.source, sizeof(ev.source), "%s", _activeJob.source[0] ? _activeJob.source : "rtc_alarm");
+    snprintf(ev.status, sizeof(ev.status), "%s", dropped ? "completed" : "failed");
 
     if (_rtc && _rtc->isHealthy()) {
-      DateTime now = _rtc->now();
-      snprintf(ev.dateStr, sizeof(ev.dateStr), "%04u-%02u-%02u", now.year(), now.month(), now.day());
-      ev.epochSec = now.unixtime();
+      DateTime dt = _rtc->now();
+      snprintf(ev.dateStr, sizeof(ev.dateStr), "%04u-%02u-%02u", dt.year(), dt.month(), dt.day());
+      ev.epochSec = dt.unixtime();
     } else {
-      snprintf(ev.dateStr, sizeof(ev.dateStr), "2026-01-01");
+      snprintf(ev.dateStr, sizeof(ev.dateStr), "2026-12-05");
       ev.epochSec = 0;
     }
 
-    _eventTail = (_eventTail + 1) % MAX_PENDING_EVENTS;
-    ++_eventCount;
+    pushPendingEvent(ev);
+    _telemetryDirty = true; // Push real-time update to MediKit Android App immediately!
+
+    Serial.print(F("[DROP] Slot "));
+    Serial.print(slotIdx + 1);
+    Serial.print(F(" ("));
+    Serial.print(_state.medicines[medIdx].name);
+    Serial.println(F(") -> DISPENSED (streaming to MediKit App)"));
   }
 };
 
