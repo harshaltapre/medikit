@@ -64,8 +64,9 @@ A portable, battery-backed **12-Slot (`3 Medicines × 4 Single-Pill Slots`) Auto
 ├── README.md                              # Project features, app & dual-servo hardware overview
 ├── AndroidApp/                            # Kotlin + Jetpack Compose real-time mobile app
 │   └── README.md                          # Android screens, build & Firebase setup guide
-├── SmartMedicineDispenser/                # NodeMCU ESP8266 Dual-Servo + RTC C++ firmware
-│   └── README.md                          # Firmware modules, calibration & Serial CLI guide
+├── SmartMedicineDispenser/                # Single-file NodeMCU ESP8266 Dual-Servo + RTC sketch
+│   ├── SmartMedicineDispenser.ino         # All-in-one firmware (360° + 180° servos, RTC, EEPROM, RTDB)
+│   └── README.md                          # Pinout, calibration & Serial CLI guide
 └── doc/                                   # IEEE paper, Final Report, 17-slide PPTX & CAD
     ├── README.md                          # Documentation index
     ├── Smart_Medicine_Dispenser_IEEE_Research_Paper.docx

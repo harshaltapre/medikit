@@ -14,5 +14,7 @@ This directory contains all academic, technical, presentation, and mechanical fa
    - [`Smart_Medicine_Reminder_50_Percent_Progress_Report.docx`](./Smart_Medicine_Reminder_50_Percent_Progress_Report.docx) & [`.pdf`](./Smart_Medicine_Reminder_50_Percent_Progress_Report.pdf)
 5. **3 mm (`0.3 cm`) PVC Foam Board Mechanical Design & Cut-Sheets:**
    - [`./pvc_3mm_design/`](./pvc_3mm_design/) — 4-layer exploded view with exact centimeter (`cm`) dimensions and 2D cutting templates.
-6. **Linked Figure & Photo Placeholders:**
+6. **Hardware Pin Connection Guide:**
+   - [`PIN_CONNECTION_GUIDE.md`](./PIN_CONNECTION_GUIDE.md) & [`./images/fig3_hardware_wiring.jpg`](./images/fig3_hardware_wiring.jpg) — Color-coded NodeMCU ESP8266, Dual-Servo (`360°` + `180°`), `DS3231` RTC, and `18650` Li-Ion + `TP4056` + `5 V` Boost wiring reference.
+7. **Linked Figure & Photo Placeholders:**
    - [`./images/`](./images/) — Target folder referenced by hyperlinks in both the Final Project Report (`.docx`) and Final Presentation (`.pptx`). See [`./images/README.md`](./images/README.md) for exact filenames when adding your photos.
