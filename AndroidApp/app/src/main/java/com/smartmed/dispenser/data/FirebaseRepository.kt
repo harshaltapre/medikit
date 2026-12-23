@@ -11,9 +11,9 @@ import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
 import com.google.firebase.messaging.FirebaseMessaging
 import com.smartmed.dispenser.model.DeviceStatus
+import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.DispensingEvent
 import com.smartmed.dispenser.model.MedicineAlarm
-import com.smartmed.dispenser.model.MedicineSlotGroup
 import com.smartmed.dispenser.model.UserProfile
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -23,19 +23,17 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 
 /**
- * Firebase Realtime Database repository for the 12-slot (3 medicines × 4 slots)
- * PVC rotary smart medicine dispenser, authenticated & routed via the user's
- * permanent API Key (`SMD-...`).
+ * Firebase Realtime Database repository for the 8-slot customizable rotary
+ * smart medicine dispenser, authenticated & routed via the user's permanent
+ * API Key (`SMD-...`).
  *
- * All hardware telemetry, medicines, alarms, manual commands, and drop logs live under:
+ * All hardware telemetry, custom slot assignments, alarms, manual commands,
+ * and drop logs live under:
  *   `/apiKeys/{apiKey}/dispenser/{deviceId}/...`
- *
- * The ESP8266 uses the exact same `USER_API_KEY` + `DEVICE_ID` to fetch alarms & commands
- * and stream live telemetry (`status`, `history`, `medicines`) back to the Android app
- * directly over HTTPS REST (.json) with zero paid Cloud Functions required.
  */
 class FirebaseRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
@@ -173,11 +171,6 @@ class FirebaseRepository(
         )
     }
 
-    /**
-     * Retrieves the user's existing permanent API key from Firebase Realtime Database
-     * so logging out and logging back in always assigns the exact same hardware API key.
-     * Generates and stores one only on first login.
-     */
     suspend fun ensurePermanentApiKey(
         user: FirebaseUser,
         preferredName: String? = null
@@ -240,10 +233,6 @@ class FirebaseRepository(
         )
     }
 
-    /**
-     * Generates a fresh API key, copies existing dispenser configuration/history under the new key,
-     * and marks the previous key as "revoked" so hardware using the old key knows to update.
-     */
     suspend fun regenerateApiKey(
         userId: String,
         currentApiKey: String,
@@ -258,7 +247,6 @@ class FirebaseRepository(
         val newKey = generateSecureApiKey(uid = userId, isRegeneration = true)
         val now = System.currentTimeMillis()
 
-        // Preserve existing dispenser data (medicines, alarms, history) when rotating API keys
         val oldDispenserSnap = if (currentApiKey.isNotBlank()) {
             runCatching {
                 rtdb.getReference(dispenserPath(currentApiKey, deviceId)).get().await()
@@ -273,7 +261,9 @@ class FirebaseRepository(
             "apiKeys/$newKey/email" to email,
             "apiKeys/$newKey/status" to "active",
             "apiKeys/$newKey/createdAt" to now,
-            "apiKeys/$newKey/deviceId" to deviceId
+            "apiKeys/$newKey/deviceId" to deviceId,
+            "pairing/$deviceId/apiKey" to newKey,
+            "pairing/$deviceId/updatedAt" to ServerValue.TIMESTAMP
         )
 
         val oldVal = oldDispenserSnap?.value
@@ -326,6 +316,20 @@ class FirebaseRepository(
         return stored?.takeIf { it.isNotBlank() } ?: DEFAULT_DEVICE_ID
     }
 
+    suspend fun publishPairingKey(apiKey: String, deviceId: String) {
+        val cleanKey = apiKey.trim()
+        val cleanId = deviceId.trim().ifBlank { DEFAULT_DEVICE_ID }
+        if (cleanKey.isBlank()) return
+        runCatching {
+            rtdb.getReference("pairing/$cleanId").setValue(
+                mapOf(
+                    "apiKey" to cleanKey,
+                    "updatedAt" to ServerValue.TIMESTAMP
+                )
+            ).await()
+        }
+    }
+
     suspend fun linkDeviceId(userId: String, apiKey: String, deviceId: String) {
         val cleanId = deviceId.trim().ifBlank { DEFAULT_DEVICE_ID }
         runCatching {
@@ -337,6 +341,7 @@ class FirebaseRepository(
             }
             rtdb.reference.updateChildren(updates).await()
         }
+        publishPairingKey(apiKey, cleanId)
         ensureDefaultDeviceNodes(apiKey, cleanId)
         syncFcmToken(apiKey, cleanId)
     }
@@ -352,38 +357,33 @@ class FirebaseRepository(
     }
 
     /**
-     * Initializes default 3-medicine × 4-slot nodes under /apiKeys/{apiKey}/dispenser/{deviceId}/
-     * if this device has never been configured yet.
+     * Initializes the 8 customizable slot nodes (`slot1`..`slot8`) under
+     * `/apiKeys/{apiKey}/dispenser/{deviceId}/slots` if not already present.
      */
     suspend fun ensureDefaultDeviceNodes(apiKey: String, deviceId: String) {
+        publishPairingKey(apiKey, deviceId)
         val base = dispenserPath(apiKey, deviceId)
-        val medsRef = rtdb.getReference("$base/medicines")
-        val existing = runCatching { medsRef.get().await() }.getOrNull()
+        val slotsRef = rtdb.getReference("$base/slots")
+        val existing = runCatching { slotsRef.get().await() }.getOrNull()
         if (existing != null && existing.exists()) return
 
-        val defaults = mapOf(
-            "med1" to mapOf(
-                "id" to 1, "name" to "Paracetamol", "dosage" to "500mg",
-                "totalSlots" to 4, "remainingQty" to 4, "givenQty" to 0,
-                "startSlot" to 1, "endSlot" to 4
-            ),
-            "med2" to mapOf(
-                "id" to 2, "name" to "Probiotic", "dosage" to "250mg",
-                "totalSlots" to 4, "remainingQty" to 4, "givenQty" to 0,
-                "startSlot" to 5, "endSlot" to 8
-            ),
-            "med3" to mapOf(
-                "id" to 3, "name" to "Vitamin D3", "dosage" to "1000IU",
-                "totalSlots" to 4, "remainingQty" to 4, "givenQty" to 0,
-                "startSlot" to 9, "endSlot" to 12
+        val defaults = defaultSlots().associate { slot ->
+            "slot${slot.slotNumber}" to mapOf(
+                "slotNumber" to slot.slotNumber,
+                "name" to slot.name,
+                "dosage" to slot.dosage,
+                "filled" to slot.filled,
+                "givenQty" to slot.givenQty
             )
-        )
+        }
+        val rev = System.currentTimeMillis() / 1000L
         runCatching {
             rtdb.getReference(base).updateChildren(
                 mapOf(
-                    "medicines" to defaults,
-                    "status/slotFilledMask" to 0x0FFF,
-                    "alarmsRevision" to (System.currentTimeMillis() / 1000L)
+                    "slots" to defaults,
+                    "slotsRevision" to rev,
+                    "status/slotFilledMask" to computeSlotMask(defaultSlots()),
+                    "alarmsRevision" to rev
                 )
             ).await()
         }
@@ -398,12 +398,18 @@ class FirebaseRepository(
                     ?: ((snapshot.child("lastSeenEpoch").getValue(Long::class.java) ?: 0L) * 1000L)
                 val rtcTime = snapshot.child("rtcTime").getValue(String::class.java) ?: ""
                 val state = snapshot.child("dispensingState").getValue(String::class.java) ?: "idle"
-                val mask = (snapshot.child("slotFilledMask").getValue(Long::class.java) ?: 0x0FFFL).toInt()
-                val currentSlot = (snapshot.child("currentSlot").getValue(Long::class.java) ?: 1L).toInt().coerceIn(1, 12)
-                val syncedCount = (snapshot.child("syncedAlarmCount").getValue(Long::class.java) ?: 0L).toInt().coerceAtLeast(0)
+                val mask = (snapshot.child("slotFilledMask").getValue(Long::class.java) ?: 0x07L).toInt() and 0xFF
+                val currentSlot = (snapshot.child("currentSlot").getValue(Long::class.java) ?: 1L)
+                    .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+                val totalSlots = (snapshot.child("totalSlots").getValue(Long::class.java) ?: DeviceStatus.TOTAL_SLOTS.toLong())
+                    .toInt().coerceAtLeast(1)
+                val syncedCount = (snapshot.child("syncedAlarmCount").getValue(Long::class.java) ?: 0L)
+                    .toInt().coerceAtLeast(0)
                 val syncedRev = snapshot.child("syncedRevision").getValue(Long::class.java) ?: 0L
+                val syncedSlotsRev = snapshot.child("slotsRevision").getValue(Long::class.java) ?: 0L
                 val rssi = (snapshot.child("wifiRssi").getValue(Long::class.java) ?: 0L).toInt()
-                val pendingEv = (snapshot.child("pendingOfflineEvents").getValue(Long::class.java) ?: 0L).toInt().coerceAtLeast(0)
+                val pendingEv = (snapshot.child("pendingOfflineEvents").getValue(Long::class.java) ?: 0L)
+                    .toInt().coerceAtLeast(0)
                 trySend(
                     DeviceStatus(
                         deviceId = deviceId,
@@ -413,8 +419,10 @@ class FirebaseRepository(
                         dispensingState = state,
                         slotFilledMask = mask,
                         currentSlot = currentSlot,
+                        totalSlots = totalSlots,
                         syncedAlarmCount = syncedCount,
                         syncedRevision = syncedRev,
+                        syncedSlotsRevision = syncedSlotsRev,
                         wifiRssi = rssi,
                         pendingOfflineEvents = pendingEv
                     )
@@ -440,25 +448,33 @@ class FirebaseRepository(
         awaitClose { runCatching { ref.removeEventListener(listener) } }
     }
 
-    fun observeMedicines(apiKey: String, deviceId: String): Flow<List<MedicineSlotGroup>> = callbackFlow {
-        val ref = rtdb.getReference("${dispenserPath(apiKey, deviceId)}/medicines")
+    fun observeSlotsRevision(apiKey: String, deviceId: String): Flow<Long> = callbackFlow {
+        val ref = rtdb.getReference("${dispenserPath(apiKey, deviceId)}/slotsRevision")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(snapshot.getValue(Long::class.java) ?: 0L)
+            }
+
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        runCatching { ref.addValueEventListener(listener) }
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeSlots(apiKey: String, deviceId: String): Flow<List<DispenserSlot>> = callbackFlow {
+        val ref = rtdb.getReference("${dispenserPath(apiKey, deviceId)}/slots")
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 if (!snapshot.exists()) return
-                val list = (1..3).map { idx ->
-                    val child = snapshot.child("med$idx")
-                    val def = defaultMedicine(idx)
-                    val start = (idx - 1) * 4 + 1
-                    val end = start + 3
-                    MedicineSlotGroup(
-                        id = idx,
-                        name = child.child("name").getValue(String::class.java)?.takeIf { it.isNotBlank() } ?: def.name,
+                val list = (1..DeviceStatus.TOTAL_SLOTS).map { slotNum ->
+                    val child = snapshot.child("slot$slotNum")
+                    val def = defaultSlot(slotNum)
+                    DispenserSlot(
+                        slotNumber = slotNum,
+                        name = child.child("name").getValue(String::class.java) ?: def.name,
                         dosage = child.child("dosage").getValue(String::class.java) ?: def.dosage,
-                        totalSlots = 4,
-                        remainingQty = (child.child("remainingQty").getValue(Long::class.java) ?: 4L).toInt().coerceIn(0, 4),
-                        givenQty = (child.child("givenQty").getValue(Long::class.java) ?: 0L).toInt().coerceAtLeast(0),
-                        startSlot = start,
-                        endSlot = end
+                        filled = child.child("filled").getValue(Boolean::class.java) ?: def.filled,
+                        givenQty = (child.child("givenQty").getValue(Long::class.java) ?: 0L).toInt().coerceAtLeast(0)
                     )
                 }
                 trySend(list)
@@ -480,8 +496,10 @@ class FirebaseRepository(
                 }
                 val list = snapshot.children.mapNotNull { child ->
                     val id = child.key ?: return@mapNotNull null
-                    val medId = (child.child("medicineId").getValue(Long::class.java) ?: 1L).toInt().coerceIn(1, 3)
-                    val medName = child.child("medicineName").getValue(String::class.java) ?: "Medicine $medId"
+                    val slotNum = (child.child("slotNumber").getValue(Long::class.java)
+                        ?: child.child("medicineId").getValue(Long::class.java)
+                        ?: 1L).toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+                    val medName = child.child("medicineName").getValue(String::class.java) ?: "Slot $slotNum"
                     val times = child.child("times").children
                         .mapNotNull { it.getValue(String::class.java) }
                         .filter { it.isNotBlank() }
@@ -494,10 +512,11 @@ class FirebaseRepository(
                         .filter { it.isNotBlank() }
                     MedicineAlarm(
                         id = id,
-                        medicineId = medId,
+                        slotNumber = slotNum,
                         medicineName = medName,
                         times = times.sorted(),
-                        quantity = (child.child("quantity").getValue(Long::class.java) ?: 1L).toInt().coerceIn(1, 4),
+                        quantity = (child.child("quantity").getValue(Long::class.java) ?: 1L)
+                            .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS),
                         enabled = child.child("enabled").getValue(Boolean::class.java) ?: true,
                         skipDates = skipDates.sorted()
                     )
@@ -525,9 +544,9 @@ class FirebaseRepository(
                         ?: ((child.child("timestampEpoch").getValue(Long::class.java) ?: 0L) * 1000L)
                     DispensingEvent(
                         id = id,
-                        medicineId = (child.child("medicineId").getValue(Long::class.java) ?: 1L).toInt(),
+                        slotNumber = (child.child("slotNumber").getValue(Long::class.java) ?: 1L)
+                            .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS),
                         medicineName = child.child("medicineName").getValue(String::class.java) ?: "",
-                        slotNumber = (child.child("slotNumber").getValue(Long::class.java) ?: 1L).toInt(),
                         scheduledQty = (child.child("scheduledQty").getValue(Long::class.java) ?: 1L).toInt(),
                         dispensedQty = (child.child("dispensedQty").getValue(Long::class.java) ?: 0L).toInt(),
                         source = child.child("source").getValue(String::class.java) ?: "rtc_alarm",
@@ -546,42 +565,62 @@ class FirebaseRepository(
     }
 
     /**
-     * Updates one of the 3 registered medicines and synchronizes its 4 physical slots
-     * inside the 12-bit slotFilledMask so ESP8266 knows exact filled slots immediately.
+     * Updates a single compartment (Slot 1..8) and bumps slotsRevision so the ESP8266
+     * permanently stores the new medicine name, dosage, and loaded state in EEPROM.
      */
-    suspend fun saveMedicine(
+    suspend fun saveSlot(
         apiKey: String,
         deviceId: String,
-        medicine: MedicineSlotGroup,
-        updatedSlotMask: Int
-    ) {
+        slot: DispenserSlot,
+        updatedMask: Int
+    ): Long {
         val base = dispenserPath(apiKey, deviceId)
+        val rev = System.currentTimeMillis() / 1000L
         val updates = mapOf(
-            "$base/medicines/med${medicine.id}/id" to medicine.id,
-            "$base/medicines/med${medicine.id}/name" to medicine.name.trim(),
-            "$base/medicines/med${medicine.id}/dosage" to medicine.dosage.trim(),
-            "$base/medicines/med${medicine.id}/totalSlots" to 4,
-            "$base/medicines/med${medicine.id}/remainingQty" to medicine.remainingQty.coerceIn(0, 4),
-            "$base/medicines/med${medicine.id}/givenQty" to medicine.givenQty.coerceAtLeast(0),
-            "$base/medicines/med${medicine.id}/startSlot" to medicine.startSlot,
-            "$base/medicines/med${medicine.id}/endSlot" to medicine.endSlot,
-            "$base/status/slotFilledMask" to (updatedSlotMask and 0x0FFF)
+            "$base/slots/slot${slot.slotNumber}/slotNumber" to slot.slotNumber,
+            "$base/slots/slot${slot.slotNumber}/name" to slot.name.trim(),
+            "$base/slots/slot${slot.slotNumber}/dosage" to slot.dosage.trim(),
+            "$base/slots/slot${slot.slotNumber}/filled" to slot.filled,
+            "$base/slots/slot${slot.slotNumber}/givenQty" to slot.givenQty.coerceAtLeast(0),
+            "$base/slotsRevision" to rev,
+            "$base/status/slotFilledMask" to (updatedMask and 0xFF)
         )
         rtdb.reference.updateChildren(updates).await()
+        return rev
     }
 
     /**
-     * Saves an alarm and increments alarmsRevision so ESP8266 downloads and persists it
-     * to EEPROM permanently until explicitly deleted by the user.
+     * Marks all 8 physical slots as loaded in one atomic write and bumps slotsRevision.
      */
+    suspend fun setAllSlotsFilled(
+        apiKey: String,
+        deviceId: String,
+        slots: List<DispenserSlot>,
+        filled: Boolean
+    ): Long {
+        val base = dispenserPath(apiKey, deviceId)
+        val rev = System.currentTimeMillis() / 1000L
+        val updates = mutableMapOf<String, Any>(
+            "$base/slotsRevision" to rev,
+            "$base/status/slotFilledMask" to (if (filled) 0xFF else 0x00)
+        )
+        slots.forEach { slot ->
+            updates["$base/slots/slot${slot.slotNumber}/filled"] = filled
+        }
+        rtdb.reference.updateChildren(updates).await()
+        return rev
+    }
+
     suspend fun saveAlarm(apiKey: String, deviceId: String, alarm: MedicineAlarm): Long {
         val base = dispenserPath(apiKey, deviceId)
-        val revision = System.currentTimeMillis() / 1000L
+        val nowMs = System.currentTimeMillis()
+        val revision = nowMs / 1000L
+        val tzOffsetSec = TimeZone.getDefault().getOffset(nowMs) / 1000
         val payload = mapOf(
-            "medicineId" to alarm.medicineId.coerceIn(1, 3),
+            "slotNumber" to alarm.slotNumber.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
             "medicineName" to alarm.medicineName,
             "times" to alarm.times.distinct().sorted(),
-            "quantity" to alarm.quantity.coerceIn(1, 4),
+            "quantity" to alarm.quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
             "enabled" to alarm.enabled,
             "skipDates" to alarm.skipDates.distinct().sorted(),
             "updatedAt" to ServerValue.TIMESTAMP
@@ -590,7 +629,8 @@ class FirebaseRepository(
             mapOf(
                 "$base/alarms/${alarm.id}" to payload,
                 "$base/alarmsRevision" to revision,
-                "$base/rtcSyncEpoch" to revision
+                "$base/rtcSyncEpoch" to revision,
+                "$base/tzOffsetSec" to tzOffsetSec
             )
         ).await()
         return revision
@@ -621,22 +661,22 @@ class FirebaseRepository(
     }
 
     /**
-     * Sends an immediate manual drop command for one of the 3 registered medicines.
-     * ESP8266 reads /apiKeys/{apiKey}/dispenser/{deviceId}/manualCommand on its next sync.
+     * Sends an immediate manual drop command for a specific physical slot (1..8).
+     * ESP8266 reads /manualCommand on its next 5s sync and rotates right to that slot.
      */
     suspend fun sendManualDropCommand(
         apiKey: String,
         deviceId: String,
-        medicine: MedicineSlotGroup,
+        slot: DispenserSlot,
         quantity: Int = 1
     ) {
         val base = dispenserPath(apiKey, deviceId)
         val requestId = "cmd_${System.currentTimeMillis()}"
         val payload = mapOf(
             "requestId" to requestId,
-            "medicineId" to medicine.id,
-            "medicineName" to medicine.displayName,
-            "quantity" to quantity.coerceIn(1, 4),
+            "slotNumber" to slot.slotNumber.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
+            "medicineName" to slot.displayName,
+            "quantity" to quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
             "status" to "pending",
             "requestedAtMs" to ServerValue.TIMESTAMP
         )
@@ -644,27 +684,26 @@ class FirebaseRepository(
     }
 
     /**
-     * Logs a manual drop immediately when hardware is offline so local analytics stay accurate,
-     * and pushes current phone epoch so ESP8266 DS3231 RTC can auto-sync upon reconnection.
+     * Records a local drop when hardware is offline so analytics stay consistent.
      */
     suspend fun logAppFallbackDrop(
         apiKey: String,
         deviceId: String,
-        medicine: MedicineSlotGroup,
-        slotNumber: Int,
+        slot: DispenserSlot,
         updatedSlotMask: Int
     ) {
         val base = dispenserPath(apiKey, deviceId)
         val eventId = "ev_${System.currentTimeMillis()}"
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val rev = System.currentTimeMillis() / 1000L
         val updates = mapOf(
-            "$base/medicines/med${medicine.id}/remainingQty" to (medicine.remainingQty - 1).coerceAtLeast(0),
-            "$base/medicines/med${medicine.id}/givenQty" to (medicine.givenQty + 1),
-            "$base/status/slotFilledMask" to (updatedSlotMask and 0x0FFF),
+            "$base/slots/slot${slot.slotNumber}/filled" to false,
+            "$base/slots/slot${slot.slotNumber}/givenQty" to (slot.givenQty + 1),
+            "$base/slotsRevision" to rev,
+            "$base/status/slotFilledMask" to (updatedSlotMask and 0xFF),
             "$base/history/$eventId" to mapOf(
-                "medicineId" to medicine.id,
-                "medicineName" to medicine.displayName,
-                "slotNumber" to slotNumber,
+                "slotNumber" to slot.slotNumber,
+                "medicineName" to slot.displayName,
                 "scheduledQty" to 1,
                 "dispensedQty" to 1,
                 "source" to "manual_app",
@@ -676,25 +715,45 @@ class FirebaseRepository(
         rtdb.reference.updateChildren(updates).await()
     }
 
+    /**
+     * Pushes UTC epoch seconds AND the phone's local timezone offset so the
+     * DS3231 RTC keeps accurate local wall-clock time (e.g. IST UTC+05:30).
+     */
     suspend fun pushPhoneTimeForRtcSync(apiKey: String, deviceId: String) {
         val base = dispenserPath(apiKey, deviceId)
-        val epochSec = System.currentTimeMillis() / 1000L
+        val nowMs = System.currentTimeMillis()
+        val epochSec = nowMs / 1000L
+        val tzOffsetSec = TimeZone.getDefault().getOffset(nowMs) / 1000
         runCatching {
-            rtdb.getReference("$base/rtcSyncEpoch").setValue(epochSec).await()
+            rtdb.getReference(base).updateChildren(
+                mapOf(
+                    "rtcSyncEpoch" to epochSec,
+                    "tzOffsetSec" to tzOffsetSec
+                )
+            ).await()
         }
     }
 
     companion object {
         const val DEFAULT_DEVICE_ID = "MEDI_001"
 
-        fun defaultMedicine(id: Int): MedicineSlotGroup {
-            val start = (id - 1) * 4 + 1
-            val end = start + 3
-            return when (id) {
-                1 -> MedicineSlotGroup(1, "Paracetamol", "500mg", 4, 4, 0, start, end)
-                2 -> MedicineSlotGroup(2, "Probiotic", "250mg", 4, 4, 0, start, end)
-                else -> MedicineSlotGroup(3, "Vitamin D3", "1000IU", 4, 4, 0, start, end)
+        fun defaultSlot(slotNumber: Int): DispenserSlot = when (slotNumber) {
+            1 -> DispenserSlot(1, "Paracetamol", "500mg", filled = true, givenQty = 0)
+            2 -> DispenserSlot(2, "Probiotic", "250mg", filled = true, givenQty = 0)
+            3 -> DispenserSlot(3, "Vitamin D3", "1000IU", filled = true, givenQty = 0)
+            else -> DispenserSlot(slotNumber, "", "", filled = false, givenQty = 0)
+        }
+
+        fun defaultSlots(): List<DispenserSlot> = (1..DeviceStatus.TOTAL_SLOTS).map { defaultSlot(it) }
+
+        fun computeSlotMask(slots: List<DispenserSlot>): Int {
+            var mask = 0
+            slots.forEach { slot ->
+                if (slot.filled && slot.slotNumber in 1..DeviceStatus.TOTAL_SLOTS) {
+                    mask = mask or (1 shl (slot.slotNumber - 1))
+                }
             }
+            return mask and 0xFF
         }
     }
 }

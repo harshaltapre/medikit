@@ -121,8 +121,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.smartmed.dispenser.model.DeviceStatus
+import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.MedicineAlarm
-import com.smartmed.dispenser.model.MedicineSlotGroup
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -154,10 +155,15 @@ private enum class AppPage {
     Settings
 }
 
-private fun medAccentColor(medicineId: Int): Color = when (medicineId) {
-    1 -> WarmGold
-    2 -> Color(0xFFF2C5C5)
-    else -> Color(0xFFA9B8F5)
+private fun medAccentColor(slotNumber: Int): Color = when ((slotNumber - 1).mod(8)) {
+    0 -> WarmGold
+    1 -> Color(0xFFF2C5C5)
+    2 -> Color(0xFFA9B8F5)
+    3 -> Color(0xFF9EE0C2)
+    4 -> Color(0xFFF7D4A8)
+    5 -> Color(0xFFCBB6F7)
+    6 -> Color(0xFFA3D8F4)
+    else -> Color(0xFFF5B7CE)
 }
 
 @Composable
@@ -225,17 +231,17 @@ fun DispenserAppRoot(
                     AppPage.Home -> HomeDashboardScreen(
                         state = state,
                         onNavigate = { activePage = it },
-                        onDropMedicine = { medId, qty -> viewModel.dropMedicineNow(medId, qty) },
-                        onSaveMedicine = viewModel::saveMedicine,
+                        onDropSlot = { slotNum, qty -> viewModel.dropSlotNow(slotNum, qty) },
+                        onSaveSlot = viewModel::saveSlot,
                         onToggleAlarm = viewModel::toggleAlarm,
                         onDeleteAlarm = viewModel::deleteAlarm
                     )
 
                     AppPage.AddAlarm -> AddAlarmScreen(
-                        medicines = state.medicines,
+                        slots = state.slots,
                         onBack = { activePage = AppPage.Home },
-                        onSaveAlarm = { medId, times, qty, skipDates, enabled ->
-                            viewModel.saveAlarm(medId, times, qty, skipDates, enabled)
+                        onSaveAlarm = { slotNum, times, qty, skipDates, enabled ->
+                            viewModel.saveAlarm(slotNum, times, qty, skipDates, enabled)
                             activePage = AppPage.Home
                         }
                     )
@@ -245,7 +251,8 @@ fun DispenserAppRoot(
                         onSignOut = onFullSignOut,
                         onCopyApiKey = { viewModel.showStatusMessage("Permanent API key copied for ESP8266") },
                         onRegenerateApiKey = viewModel::regenerateApiKey,
-                        onSaveMedicine = viewModel::saveMedicine,
+                        onSaveSlot = viewModel::saveSlot,
+                        onSetAllSlotsFilled = viewModel::setAllSlotsFilled,
                         onUpdateDeviceId = viewModel::updateDeviceId,
                         onSyncRtcClock = viewModel::syncRtcClockNow
                     )
@@ -606,14 +613,14 @@ private fun EmailAuthDialog(
 }
 
 // -----------------------------------------------------------------------------
-// Screen 2: Home Dashboard (Preserves Exact MediKit Layout + 12-Slot Analytics)
+// Screen 2: Home Dashboard (MediKit Layout + 8-Slot Customizable Wheel)
 // -----------------------------------------------------------------------------
 @Composable
 private fun HomeDashboardScreen(
     state: DispenserUiState,
     onNavigate: (AppPage) -> Unit,
-    onDropMedicine: (Int, Int) -> Unit,
-    onSaveMedicine: (Int, String, String, Int) -> Unit,
+    onDropSlot: (Int, Int) -> Unit,
+    onSaveSlot: (Int, String, String, Boolean) -> Unit,
     onToggleAlarm: (String, Boolean) -> Unit,
     onDeleteAlarm: (String) -> Unit
 ) {
@@ -634,7 +641,7 @@ private fun HomeDashboardScreen(
     val dateItems = remember { buildWeekDates() }
     var selectedDateIndex by remember { mutableIntStateOf(1) }
     var alarmOffset by remember { mutableIntStateOf(0) }
-    var editingMedicine by remember { mutableStateOf<MedicineSlotGroup?>(null) }
+    var editingSlot by remember { mutableStateOf<DispenserSlot?>(null) }
 
     val selectedYmd = dateItems.getOrNull(selectedDateIndex)?.third ?: ""
     val activeAlarmsForDay = remember(state.alarms, selectedYmd) {
@@ -649,11 +656,11 @@ private fun HomeDashboardScreen(
         }
     }
 
-    val lowStockCount = remember(state.medicines) { state.medicines.count { it.isLowStock } }
-    val online = state.deviceStatus.isOnline
+    val lowStockCount = remember(state.slots) { state.slots.count { it.isAssigned && !it.filled } }
+    val online = state.isHardwareOnline
     val dropLogsItemIndex = 6 +
         (if (orderedAlarms.isEmpty()) 1 else orderedAlarms.size) +
-        1 + state.medicines.size + 1 +
+        2 + state.slots.size + 1 +
         (if (state.alarms.isEmpty()) 1 else state.alarms.size)
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -821,7 +828,7 @@ private fun HomeDashboardScreen(
             }
         }
 
-        // 4. Medicine Analytics Card (Styled in Signature ForestTeal + WarmGold)
+        // 4. 8-Slot Compartment Analytics Card (ForestTeal + WarmGold)
         item {
             Surface(
                 shape = RoundedCornerShape(28.dp),
@@ -840,11 +847,11 @@ private fun HomeDashboardScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Analytics, contentDescription = null, tint = WarmGold, modifier = Modifier.size(19.dp))
                             Spacer(Modifier.width(7.dp))
-                            Text("Medicine Analytics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text("8-Slot Analytics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                         Surface(shape = RoundedCornerShape(12.dp), color = MutedTeal) {
                             Text(
-                                text = "${state.analytics.totalGiven} given · ${state.analytics.totalRemaining}/12 left",
+                                text = "${state.analytics.totalGiven} given · ${state.analytics.totalLoaded}/8 loaded",
                                 color = WarmGold,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -858,43 +865,65 @@ private fun HomeDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         AnalyticsMiniPill("Given", "${state.analytics.totalGiven}", Modifier.weight(1f))
-                        AnalyticsMiniPill("Remaining", "${state.analytics.totalRemaining}/12", Modifier.weight(1f))
+                        AnalyticsMiniPill("Loaded", "${state.analytics.totalLoaded}/8", Modifier.weight(1f))
                         AnalyticsMiniPill("Success", "${state.analytics.adherencePercent}%", Modifier.weight(1f))
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        state.medicines.forEach { med ->
-                            val frac = (med.remainingQty.toFloat() / 4f).coerceIn(0f, 1f)
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "${med.displayName} (S${med.startSlot}–S${med.endSlot})",
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = "${med.givenQty} given · ${med.remainingQty}/4",
-                                        color = WarmGold,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                    // Compact 2 x 4 compartment overview inside Analytics card
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(state.slots.take(4), state.slots.drop(4).take(4)).forEach { rowSlots ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowSlots.forEach { slot ->
+                                    val isCurrent = online && state.deviceStatus.currentSlot == slot.slotNumber
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (slot.filled) MutedTeal else Color(0xFF1F4743),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(
+                                                width = if (isCurrent) 1.5.dp else 0.dp,
+                                                color = if (isCurrent) WarmGold else Color.Transparent,
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .clickable { editingSlot = slot }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                            horizontalAlignment = Alignment.Start
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "S${slot.slotNumber}",
+                                                    color = if (slot.filled) WarmGold else SoftMint,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (slot.filled) WarmGold else Color(0xFF3E6662))
+                                                )
+                                            }
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = if (slot.isAssigned) slot.name else "Empty",
+                                                color = if (slot.isAssigned) Color.White else SoftMint,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
-                                LinearProgressIndicator(
-                                    progress = { frac },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(4.dp)),
-                                    color = WarmGold,
-                                    trackColor = MutedTeal
-                                )
                             }
                         }
                     }
@@ -970,7 +999,7 @@ private fun HomeDashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "No alarms set yet. Tap + Add Alarm to schedule from your 3 medicines.",
+                            text = "No alarms set yet. Tap + Add Alarm to schedule from your 8 slots.",
                             color = InkMuted,
                             fontSize = 13.sp,
                             modifier = Modifier.weight(1f)
@@ -991,19 +1020,19 @@ private fun HomeDashboardScreen(
                 items = orderedAlarms,
                 key = { idx, alm -> "dose_${alm.id}_$idx" }
             ) { idx, alarm ->
-                val med = state.medicines.firstOrNull { it.id == alarm.medicineId }
-                    ?: MedicineSlotGroup(id = alarm.medicineId, name = alarm.medicineName)
+                val slot = state.slots.firstOrNull { it.slotNumber == alarm.slotNumber }
+                    ?: DispenserSlot(slotNumber = alarm.slotNumber, name = alarm.medicineName)
                 ToTakeDoseCard(
                     alarm = alarm,
-                    medicine = med,
+                    slot = slot,
                     defaultPeekGold = idx == 1,
-                    onDropNow = { onDropMedicine(med.id, alarm.quantity) },
+                    onDropNow = { onDropSlot(slot.slotNumber, alarm.quantity) },
                     onDeleteAlarm = { onDeleteAlarm(alarm.id) }
                 )
             }
         }
 
-        // 7. 12-Slot Wheel Medicine Cards (3 Medicines × 4 Physical Single-Pill Slots)
+        // 7. 8-Slot Customizable Wheel Section
         item {
             Row(
                 modifier = Modifier
@@ -1013,14 +1042,14 @@ private fun HomeDashboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "12-Slot Wheel (3 × 4)",
+                    text = "8-Slot Wheel",
                     color = InkDark,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Surface(shape = RoundedCornerShape(14.dp), color = ForestTeal) {
                     Text(
-                        text = "${state.analytics.totalRemaining}/12 left · ${state.analytics.totalGiven} given",
+                        text = "${state.analytics.totalLoaded}/8 loaded · ${state.analytics.totalGiven} given",
                         color = WarmGold,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -1030,18 +1059,75 @@ private fun HomeDashboardScreen(
             }
         }
 
-        itemsIndexed(
-            items = state.medicines,
-            key = { _, med -> "wheel_med_${med.id}" }
-        ) { _, med ->
+        // Interactive 8-slot wheel status strip (shows live ESP8266 currentSlot)
+        item {
             Surface(
-                shape = RoundedCornerShape(28.dp),
+                shape = RoundedCornerShape(22.dp),
                 color = SoftCard,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    state.slots.forEach { slot ->
+                        val isCurrent = online && state.deviceStatus.currentSlot == slot.slotNumber
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        slot.filled -> ForestTeal
+                                        else -> Color.White
+                                    }
+                                )
+                                .border(
+                                    width = if (isCurrent) 2.5.dp else 1.5.dp,
+                                    color = when {
+                                        isCurrent -> WarmGold
+                                        slot.filled -> ForestTeal
+                                        else -> Color(0xFFCBD5E1)
+                                    },
+                                    shape = CircleShape
+                                )
+                                .clickable { editingSlot = slot },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${slot.slotNumber}",
+                                color = if (slot.filled) Color.White else InkMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        itemsIndexed(
+            items = state.slots,
+            key = { _, slot -> "wheel_slot_${slot.slotNumber}" }
+        ) { _, slot ->
+            val isCurrent = online && state.deviceStatus.currentSlot == slot.slotNumber
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = SoftCard,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = if (isCurrent) 1.5.dp else 0.dp,
+                        color = if (isCurrent) WarmGold else Color.Transparent,
+                        shape = RoundedCornerShape(26.dp)
+                    )
+            ) {
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1051,33 +1137,76 @@ private fun HomeDashboardScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             Box(
                                 modifier = Modifier
-                                    .size(50.dp)
+                                    .size(46.dp)
                                     .clip(CircleShape)
                                     .background(Color.White),
                                 contentAlignment = Alignment.Center
                             ) {
                                 PillArtwork(
-                                    isTablet = med.id % 2 == 0,
-                                    accentColor = medAccentColor(med.id),
-                                    modifier = Modifier.size(28.dp)
+                                    isTablet = slot.slotNumber % 2 == 0,
+                                    accentColor = medAccentColor(slot.slotNumber),
+                                    modifier = Modifier.size(26.dp)
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Slot ${slot.slotNumber}",
+                                        color = InkMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (slot.filled) StatusGreenBg else Color.White
+                                    ) {
+                                        Text(
+                                            text = if (slot.filled) "Loaded" else "Empty",
+                                            color = if (slot.filled) StatusGreen else InkMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (isCurrent) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = WarmGold
+                                        ) {
+                                            Text(
+                                                text = "ALIGNED",
+                                                color = InkDark,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
-                                    text = "Medicine ${med.id} · Slots ${med.startSlot}–${med.endSlot}",
-                                    color = InkMuted,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = if (med.dosage.isNotBlank()) "${med.displayName} (${med.dosage})" else med.displayName,
-                                    color = InkDark,
+                                    text = when {
+                                        !slot.isAssigned -> "Tap Edit to assign medicine"
+                                        slot.dosage.isNotBlank() -> "${slot.name} (${slot.dosage})"
+                                        else -> slot.name
+                                    },
+                                    color = if (slot.isAssigned) InkDark else InkMuted,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (slot.givenQty > 0) {
+                                    Text(
+                                        text = "${slot.givenQty} dispensed",
+                                        color = ForestTeal,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
 
@@ -1086,59 +1215,14 @@ private fun HomeDashboardScreen(
                                 .size(34.dp)
                                 .clip(CircleShape)
                                 .background(Color.White)
-                                .clickable { editingMedicine = med },
+                                .clickable { editingSlot = slot },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.Rounded.Edit,
-                                contentDescription = "Edit ${med.displayName}",
+                                contentDescription = "Edit Slot ${slot.slotNumber}",
                                 tint = ForestTeal,
                                 modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    // 4 Physical Single-Pill Slot Dots + Remaining / Given Pill Badge
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            for (slot in med.startSlot..med.endSlot) {
-                                val filled = state.deviceStatus.isSlotFilled(slot) &&
-                                    (slot - med.startSlot) < med.remainingQty
-                                Box(
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .background(if (filled) ForestTeal else Color.White)
-                                        .border(
-                                            width = 1.5.dp,
-                                            color = if (filled) ForestTeal else Color(0xFFCBD5E1),
-                                            shape = CircleShape
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "$slot",
-                                        color = if (filled) Color.White else InkMuted,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (med.isLowStock) StatusRedBg else Color.White
-                        ) {
-                            Text(
-                                text = "${med.remainingQty}/4 left · ${med.givenQty} given",
-                                color = if (med.isLowStock) StatusRed else ForestTeal,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -1148,18 +1232,16 @@ private fun HomeDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = { onDropMedicine(med.id, 1) },
-                            enabled = med.remainingQty > 0,
+                            onClick = { onDropSlot(slot.slotNumber, 1) },
                             shape = RoundedCornerShape(20.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ForestTeal,
-                                disabledContainerColor = Color(0xFFCBD5E1)
+                                containerColor = if (slot.filled) ForestTeal else MutedTeal
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = if (med.remainingQty > 0) "Drop 1 Pill" else "Empty",
+                                text = if (slot.filled) "Drop Slot ${slot.slotNumber}" else "Rotate & Drop",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
@@ -1167,7 +1249,7 @@ private fun HomeDashboardScreen(
                         }
 
                         Button(
-                            onClick = { editingMedicine = med },
+                            onClick = { editingSlot = slot },
                             shape = RoundedCornerShape(20.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = WarmGold,
@@ -1267,7 +1349,7 @@ private fun HomeDashboardScreen(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(
-                                    text = "${alarm.medicineName} · ${alarm.quantity} pill(s)",
+                                    text = "Slot ${alarm.slotNumber} · ${alarm.medicineName} (${alarm.quantity})",
                                     fontWeight = FontWeight.Bold,
                                     color = InkDark,
                                     fontSize = 14.sp
@@ -1385,13 +1467,13 @@ private fun HomeDashboardScreen(
         }
     }
 
-    editingMedicine?.let { target ->
-        EditMedicineDialog(
-            medicine = target,
-            onDismiss = { editingMedicine = null },
-            onSave = { name, dosage, loadedQty ->
-                onSaveMedicine(target.id, name, dosage, loadedQty)
-                editingMedicine = null
+    editingSlot?.let { target ->
+        EditSlotDialog(
+            slot = target,
+            onDismiss = { editingSlot = null },
+            onSave = { name, dosage, filled ->
+                onSaveSlot(target.slotNumber, name, dosage, filled)
+                editingSlot = null
             }
         )
     }
@@ -1468,7 +1550,7 @@ private fun CircleArrowButton(
 @Composable
 private fun ToTakeDoseCard(
     alarm: MedicineAlarm,
-    medicine: MedicineSlotGroup,
+    slot: DispenserSlot,
     defaultPeekGold: Boolean,
     onDropNow: () -> Unit,
     onDeleteAlarm: () -> Unit
@@ -1559,14 +1641,14 @@ private fun ToTakeDoseCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${alarm.quantity} pill(s) · Slots ${medicine.startSlot}–${medicine.endSlot} (${medicine.remainingQty}/4 left)",
+                        text = "Slot ${slot.slotNumber} · ${if (slot.filled) "Loaded" else "Empty"} · ${alarm.quantity} pill(s)",
                         color = InkMuted,
                         fontSize = 12.sp,
                         maxLines = 1
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = if (medicine.dosage.isNotBlank()) "${medicine.displayName}, ${medicine.dosage}" else medicine.displayName,
+                        text = if (slot.dosage.isNotBlank()) "${slot.displayName}, ${slot.dosage}" else slot.displayName,
                         color = InkDark,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
@@ -1610,8 +1692,8 @@ private fun ToTakeDoseCard(
                     contentAlignment = Alignment.Center
                 ) {
                     PillArtwork(
-                        isTablet = medicine.id % 2 == 0,
-                        accentColor = medAccentColor(medicine.id),
+                        isTablet = slot.slotNumber % 2 == 0,
+                        accentColor = medAccentColor(slot.slotNumber),
                         modifier = Modifier.size(38.dp)
                     )
                 }
@@ -1911,15 +1993,15 @@ private fun BottomNavIcon(
 }
 
 // -----------------------------------------------------------------------------
-// Screen 3 (+ Tab): Set Alarm from Registered Medicines (Same Curved Header UI!)
+// Screen 3 (+ Tab): Set Alarm for Any of the 8 Customizable Slots
 // -----------------------------------------------------------------------------
 @Composable
 private fun AddAlarmScreen(
-    medicines: List<MedicineSlotGroup>,
+    slots: List<DispenserSlot>,
     onBack: () -> Unit,
     onSaveAlarm: (Int, List<String>, Int, List<String>, Boolean) -> Unit
 ) {
-    var selectedMedId by remember { mutableIntStateOf(1) }
+    var selectedSlotNumber by remember { mutableIntStateOf(1) }
     var quantity by remember { mutableIntStateOf(1) }
     var customTimeText by remember { mutableStateOf("08:00") }
     val selectedTimes = remember { mutableStateListOf("08:00") }
@@ -1927,9 +2009,12 @@ private fun AddAlarmScreen(
     var customSkipDate by remember { mutableStateOf("") }
     val skipDates = remember { mutableStateListOf<String>() }
 
-    val selectedMed = medicines.firstOrNull { it.id == selectedMedId } ?: medicines.first()
-    val maxQty = selectedMed.remainingQty.coerceAtLeast(1)
-    if (quantity > maxQty) quantity = maxQty
+    val selectedSlot = slots.firstOrNull { it.slotNumber == selectedSlotNumber } ?: slots.first()
+    val matchingLoadedCount = remember(slots, selectedSlot) {
+        if (!selectedSlot.isAssigned) 1
+        else slots.count { it.filled && it.name.equals(selectedSlot.name, ignoreCase = true) }.coerceAtLeast(1)
+    }
+    if (quantity > matchingLoadedCount) quantity = matchingLoadedCount
     val nextDays = remember { buildNextSevenDates() }
 
     Column(
@@ -1938,7 +2023,6 @@ private fun AddAlarmScreen(
             .background(Color.White)
             .verticalScroll(rememberScrollState())
     ) {
-        // Exact Original Curved Forest-Teal Header with White Center Upward Notch
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1963,18 +2047,21 @@ private fun AddAlarmScreen(
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                        medicines.forEach { med ->
-                            val active = med.id == selectedMedId
-                            Text(
-                                text = med.displayName,
-                                color = if (active) Color.White else SoftMint,
-                                fontSize = if (active) 17.sp else 14.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 1,
-                                modifier = Modifier.clickable { selectedMedId = med.id }
-                            )
-                        }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Slot $selectedSlotNumber of 8",
+                            color = WarmGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = selectedSlot.displayName,
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Spacer(Modifier.width(36.dp))
                 }
@@ -1985,29 +2072,29 @@ private fun AddAlarmScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val prevId = if (selectedMedId == 1) 3 else selectedMedId - 1
-                    val nextId = if (selectedMedId == 3) 1 else selectedMedId + 1
+                    val prevSlot = if (selectedSlotNumber == 1) 8 else selectedSlotNumber - 1
+                    val nextSlot = if (selectedSlotNumber == 8) 1 else selectedSlotNumber + 1
                     Box(
                         modifier = Modifier
                             .offset(x = (-32).dp)
                             .size(88.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFC2D4D1))
-                            .clickable { selectedMedId = prevId },
+                            .clickable { selectedSlotNumber = prevSlot },
                         contentAlignment = Alignment.Center
                     ) {
-                        PillArtwork(prevId % 2 == 0, Color.White, Modifier.size(38.dp))
+                        PillArtwork(prevSlot % 2 == 0, Color.White, Modifier.size(38.dp))
                     }
 
                     Box(
                         modifier = Modifier
                             .size(146.dp)
                             .clip(CircleShape)
-                            .background(medAccentColor(selectedMedId)),
+                            .background(medAccentColor(selectedSlotNumber)),
                         contentAlignment = Alignment.Center
                     ) {
                         PillArtwork(
-                            isTablet = selectedMedId % 2 == 0,
+                            isTablet = selectedSlotNumber % 2 == 0,
                             accentColor = Color(0xFFE7EAEE),
                             modifier = Modifier.size(82.dp)
                         )
@@ -2019,15 +2106,14 @@ private fun AddAlarmScreen(
                             .size(88.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFB3CCC8))
-                            .clickable { selectedMedId = nextId },
+                            .clickable { selectedSlotNumber = nextSlot },
                         contentAlignment = Alignment.Center
                     ) {
-                        PillArtwork(nextId % 2 == 0, Color.White, Modifier.size(38.dp))
+                        PillArtwork(nextSlot % 2 == 0, Color.White, Modifier.size(38.dp))
                     }
                 }
             }
 
-            // Signature Smooth White Upward Circular Notch
             Canvas(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -2058,45 +2144,50 @@ private fun AddAlarmScreen(
                 .padding(horizontal = 22.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Registered Medicine Selector (Slots 1-4, 5-8, 9-12)
-            Text("Select Medicine", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                medicines.forEach { med ->
-                    val selected = selectedMedId == med.id
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (selected) ForestTeal else SoftCard,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { selectedMedId = med.id }
+            // 1. 8-Slot Compartment Selector (2 x 4 grid)
+            Text("Select Slot (1–8)", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf(slots.take(4), slots.drop(4).take(4)).forEach { rowSlots ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Text(
-                                text = "Slots ${med.startSlot}–${med.endSlot}",
-                                color = if (selected) WarmGold else InkMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = med.displayName,
-                                color = if (selected) Color.White else InkDark,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${med.remainingQty}/4 pills",
-                                color = if (selected) Color(0xFFD0E0DD) else ForestTeal,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        rowSlots.forEach { slot ->
+                            val selected = selectedSlotNumber == slot.slotNumber
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = if (selected) ForestTeal else SoftCard,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { selectedSlotNumber = slot.slotNumber }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "Slot ${slot.slotNumber}",
+                                        color = if (selected) WarmGold else InkMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (slot.isAssigned) slot.name else "Empty",
+                                        color = if (selected) Color.White else if (slot.isAssigned) InkDark else InkMuted,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (slot.filled) "Loaded" else "Unloaded",
+                                        color = if (selected) Color(0xFFD0E0DD) else if (slot.filled) ForestTeal else InkMuted,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -2112,9 +2203,14 @@ private fun AddAlarmScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("Quantity per Alarm", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text("Available: ${selectedMed.remainingQty}/4 loaded", color = InkMuted, fontSize = 11.sp)
+                    Text(
+                        text = if (matchingLoadedCount > 1) "$matchingLoadedCount matching loaded slots"
+                        else "Primary compartment: Slot $selectedSlotNumber",
+                        color = InkMuted,
+                        fontSize = 11.sp
+                    )
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2131,13 +2227,13 @@ private fun AddAlarmScreen(
                             .clickable { if (quantity > 1) quantity-- }
                             .padding(horizontal = 10.dp)
                     )
-                    Text("$quantity / $maxQty", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestTeal)
+                    Text("$quantity / $matchingLoadedCount", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestTeal)
                     Text(
                         "+",
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp,
                         modifier = Modifier
-                            .clickable { if (quantity < maxQty) quantity++ }
+                            .clickable { if (quantity < matchingLoadedCount) quantity++ }
                             .padding(horizontal = 10.dp)
                     )
                 }
@@ -2349,7 +2445,7 @@ private fun AddAlarmScreen(
             Button(
                 onClick = {
                     onSaveAlarm(
-                        selectedMedId,
+                        selectedSlotNumber,
                         selectedTimes.toList(),
                         quantity,
                         skipDates.toList(),
@@ -2364,7 +2460,7 @@ private fun AddAlarmScreen(
                     .height(54.dp)
             ) {
                 Text(
-                    text = "Save Alarm for ${selectedMed.displayName}",
+                    text = "Save Alarm · Slot $selectedSlotNumber",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
@@ -2375,8 +2471,7 @@ private fun AddAlarmScreen(
 }
 
 // -----------------------------------------------------------------------------
-// Screen 4 (Settings Tab): Exact Original Hero Header + API Key Management +
-//                          3 Medicines + Hardware Telemetry & RTC Link
+// Screen 4 (Settings Tab): Hero Header + API Key + 8 Slots + Hardware Telemetry
 // -----------------------------------------------------------------------------
 @Composable
 private fun SettingsHardwareScreen(
@@ -2384,16 +2479,17 @@ private fun SettingsHardwareScreen(
     onSignOut: () -> Unit,
     onCopyApiKey: () -> Unit,
     onRegenerateApiKey: () -> Unit,
-    onSaveMedicine: (Int, String, String, Int) -> Unit,
+    onSaveSlot: (Int, String, String, Boolean) -> Unit,
+    onSetAllSlotsFilled: (Boolean) -> Unit,
     onUpdateDeviceId: (String) -> Unit,
     onSyncRtcClock: () -> Unit
 ) {
-    var editingMedicine by remember { mutableStateOf<MedicineSlotGroup?>(null) }
+    var editingSlot by remember { mutableStateOf<DispenserSlot?>(null) }
     var deviceIdInput by remember(state.deviceId) { mutableStateOf(state.deviceId) }
     var showRawApiKey by remember { mutableStateOf(false) }
     var showRegenerateConfirm by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
-    val online = state.deviceStatus.isOnline
+    val online = state.isHardwareOnline
 
     LazyColumn(
         modifier = Modifier
@@ -2473,7 +2569,7 @@ private fun SettingsHardwareScreen(
                         }
                         Surface(shape = RoundedCornerShape(12.dp), color = MutedTeal) {
                             Text(
-                                text = "12 Slots · 3 Meds × 4",
+                                text = "8 Slots · Customizable",
                                 color = WarmGold,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2563,7 +2659,7 @@ private fun SettingsHardwareScreen(
                     }
 
                     Text(
-                        text = "Paste this permanent key into USER_API_KEY in SmartMedicineDispenser/config.h (or Serial: APIKEY <key>) to stream live telemetry & RTC alarms between hardware and app.",
+                        text = "Paste this key into USER_API_KEY in SmartMedicineDispenser.ino — or type \"APIKEY <key>\" in 115200-baud Serial Monitor — so hardware syncs live and RTC status turns green.",
                         color = InkMuted,
                         fontSize = 11.sp,
                         lineHeight = 15.sp
@@ -2641,7 +2737,7 @@ private fun SettingsHardwareScreen(
             }
         }
 
-        // 3. Registered Medicines (3 Medicines × 4 Physical Slots Each)
+        // 3. My 8 Customizable Slots
         item {
             Surface(
                 shape = RoundedCornerShape(28.dp),
@@ -2653,18 +2749,18 @@ private fun SettingsHardwareScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "My 3 Medicines (4 Slots Each)",
+                        text = "My 8 Compartments (Customizable)",
                         color = InkDark,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
                     Text(
-                        text = "Set medicine names and loaded slot counts (1 pill per slot on your 12-slot wheel).",
+                        text = "Assign any medicine to Slot 1–8. Hardware remembers each slot in EEPROM.",
                         color = InkMuted,
                         fontSize = 12.sp
                     )
 
-                    state.medicines.forEach { med ->
+                    state.slots.forEach { slot ->
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = Color.White,
@@ -2673,47 +2769,51 @@ private fun SettingsHardwareScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Slots ${med.startSlot}–${med.endSlot} · ${med.displayName}",
-                                        color = InkDark,
+                                        text = "Slot ${slot.slotNumber} · ${slot.displayName}",
+                                        color = if (slot.isAssigned) InkDark else InkMuted,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${med.remainingQty}/4 loaded · ${med.givenQty} given",
-                                        color = if (med.isLowStock) StatusRed else ForestTeal,
-                                        fontSize = 12.sp,
+                                        text = buildString {
+                                            if (slot.dosage.isNotBlank()) append("${slot.dosage} · ")
+                                            append(if (slot.filled) "Loaded" else "Empty")
+                                            append(" · ${slot.givenQty} given")
+                                        },
+                                        color = if (slot.filled) ForestTeal else InkMuted,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium
                                     )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    IconButton(onClick = { editingMedicine = med }) {
-                                        Icon(Icons.Rounded.Edit, contentDescription = "Edit ${med.displayName}", tint = ForestTeal)
+                                    IconButton(onClick = { editingSlot = slot }) {
+                                        Icon(Icons.Rounded.Edit, contentDescription = "Edit Slot ${slot.slotNumber}", tint = ForestTeal)
                                     }
-                                    if (med.remainingQty < 4) {
-                                        Surface(
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = WarmGold,
-                                            modifier = Modifier.clickable {
-                                                onSaveMedicine(med.id, med.displayName, med.dosage, 4)
-                                            }
-                                        ) {
-                                            Text(
-                                                text = "Load 4",
-                                                color = InkDark,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                            )
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (slot.filled) SoftCard else WarmGold,
+                                        modifier = Modifier.clickable {
+                                            onSaveSlot(slot.slotNumber, slot.name, slot.dosage, !slot.filled)
                                         }
+                                    ) {
+                                        Text(
+                                            text = if (slot.filled) "Empty" else "Load",
+                                            color = InkDark,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
                                     }
                                 }
                             }
@@ -2721,18 +2821,14 @@ private fun SettingsHardwareScreen(
                     }
 
                     Button(
-                        onClick = {
-                            state.medicines.forEach { med ->
-                                onSaveMedicine(med.id, med.displayName, med.dosage, 4)
-                            }
-                        },
+                        onClick = { onSetAllSlotsFilled(true) },
                         shape = RoundedCornerShape(20.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Load All 12 Wheel Slots", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Load All 8 Wheel Slots", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -2808,7 +2904,7 @@ private fun SettingsHardwareScreen(
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/12  ·  180° Gate: ${state.deviceStatus.dispensingState}",
+                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/8  ·  180° Gate: ${state.deviceStatus.dispensingState}",
                                 color = InkDark,
                                 fontSize = 12.sp
                             )
@@ -2818,11 +2914,19 @@ private fun SettingsHardwareScreen(
                                 fontSize = 11.sp
                             )
                             Text(
-                                text = "ESP EEPROM Alarms: ${state.deviceStatus.syncedAlarmCount} saved  ·  Power: Li-ion + TP4056" +
+                                text = "Slot Map: ${if (state.isEspSlotsSynced) "Synced ✓" else "Pending"}  ·  Alarms: ${state.deviceStatus.syncedAlarmCount} saved" +
                                     if (state.deviceStatus.wifiRssi != 0) "  ·  ${state.deviceStatus.wifiRssi} dBm" else "",
-                                color = InkMuted,
+                                color = if (state.isEspSlotsSynced && online) StatusGreen else InkMuted,
                                 fontSize = 11.sp
                             )
+                            if (!online) {
+                                Text(
+                                    text = "Tip: If Serial shows [ALIVE], make sure Cloud=OK (send APIKEY <key> in Serial Monitor).",
+                                    color = StatusRed,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                             if (state.deviceStatus.pendingOfflineEvents > 0) {
                                 Text(
                                     text = "Pending offline drop logs uploading: ${state.deviceStatus.pendingOfflineEvents}",
@@ -2896,13 +3000,13 @@ private fun SettingsHardwareScreen(
         }
     }
 
-    editingMedicine?.let { target ->
-        EditMedicineDialog(
-            medicine = target,
-            onDismiss = { editingMedicine = null },
-            onSave = { name, dosage, loadedQty ->
-                onSaveMedicine(target.id, name, dosage, loadedQty)
-                editingMedicine = null
+    editingSlot?.let { target ->
+        EditSlotDialog(
+            slot = target,
+            onDismiss = { editingSlot = null },
+            onSave = { name, dosage, filled ->
+                onSaveSlot(target.slotNumber, name, dosage, filled)
+                editingSlot = null
             }
         )
     }
@@ -2913,7 +3017,7 @@ private fun SettingsHardwareScreen(
             title = { Text("Regenerate API Key?") },
             text = {
                 Text(
-                    "Regenerating your API key will migrate your dispenser data to a new key and revoke ${maskApiKey(state.apiKey)}. Update USER_API_KEY in SmartMedicineDispenser/config.h or via Serial (APIKEY <new_key>)."
+                    "Regenerating your API key will migrate your dispenser data to a new key and revoke ${maskApiKey(state.apiKey)}. Update USER_API_KEY in SmartMedicineDispenser.ino or via Serial (APIKEY <new_key>)."
                 )
             },
             confirmButton = {
@@ -2938,20 +3042,20 @@ private fun SettingsHardwareScreen(
 }
 
 @Composable
-private fun EditMedicineDialog(
-    medicine: MedicineSlotGroup,
+private fun EditSlotDialog(
+    slot: DispenserSlot,
     onDismiss: () -> Unit,
-    onSave: (String, String, Int) -> Unit
+    onSave: (String, String, Boolean) -> Unit
 ) {
-    var name by remember(medicine.id) { mutableStateOf(medicine.displayName) }
-    var dosage by remember(medicine.id) { mutableStateOf(medicine.dosage) }
-    var loadedQty by remember(medicine.id) { mutableIntStateOf(medicine.remainingQty.coerceIn(0, 4)) }
+    var name by remember(slot.slotNumber) { mutableStateOf(slot.name) }
+    var dosage by remember(slot.slotNumber) { mutableStateOf(slot.dosage) }
+    var filled by remember(slot.slotNumber) { mutableStateOf(slot.filled) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Medicine ${medicine.id} · Slots ${medicine.startSlot}–${medicine.endSlot}",
+                text = "Customize Slot ${slot.slotNumber}",
                 fontWeight = FontWeight.Bold
             )
         },
@@ -2960,14 +3064,15 @@ private fun EditMedicineDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Medicine Name") },
+                    label = { Text("Medicine Name (blank = Empty)") },
+                    placeholder = { Text("e.g. Paracetamol") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = dosage,
                     onValueChange = { dosage = it },
-                    label = { Text("Dosage (e.g. 500mg)") },
+                    label = { Text("Dosage (optional, e.g. 500mg)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -2976,42 +3081,28 @@ private fun EditMedicineDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Loaded Slots (0–4)", fontWeight = FontWeight.SemiBold, color = InkDark)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(SoftCard)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
+                    Column {
+                        Text("Slot Loaded?", fontWeight = FontWeight.SemiBold, color = InkDark)
                         Text(
-                            "-",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            modifier = Modifier
-                                .clickable { if (loadedQty > 0) loadedQty-- }
-                                .padding(horizontal = 10.dp)
-                        )
-                        Text("$loadedQty / 4", fontWeight = FontWeight.Bold, color = ForestTeal)
-                        Text(
-                            "+",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            modifier = Modifier
-                                .clickable { if (loadedQty < 4) loadedQty++ }
-                                .padding(horizontal = 10.dp)
+                            text = if (filled) "Pill is inside Slot ${slot.slotNumber}" else "Compartment is empty",
+                            color = InkMuted,
+                            fontSize = 11.sp
                         )
                     }
+                    MediKitIconSwitch(
+                        checked = filled,
+                        icon = Icons.Rounded.Check,
+                        onCheckedChange = { filled = it }
+                    )
                 }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSave(name, dosage, loadedQty) },
-                enabled = name.trim().isNotEmpty(),
+                onClick = { onSave(name, dosage, filled) },
                 colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
             ) {
-                Text("Save", color = Color.White)
+                Text("Save Slot", color = Color.White)
             }
         },
         dismissButton = {

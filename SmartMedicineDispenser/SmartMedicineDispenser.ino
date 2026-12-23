@@ -1,14 +1,23 @@
 /*
  * =============================================================================
- * MediKit — Smart Medicine Reminder & Automatic Dispenser (Optimized Firmware)
+ * MediKit — Smart Medicine Reminder & Automatic Dispenser (v3.0 · 8-Slot)
  * =============================================================================
  * Hardware:
  *   - NodeMCU ESP8266 (ESP-12E / CP2102)
- *   - Servo 1 (360° Continuous Rotation) -> D5 (GPIO 14) : Compartment wheel
- *   - Servo 2 (180° Positional)          -> D7 (GPIO 13) : Lid / Slot gate
+ *   - Servo 1 (360° Continuous Rotation) -> D5 (GPIO 14) : 8-Slot Wheel (45°/slot)
+ *   - Servo 2 (180° Positional)          -> D7 (GPIO 13) : Lid / Slot Gate
  *   - DS3231 I2C Real-Time Clock (0x68)  -> D2 (SDA), D1 (SCL), 3V3, GND
  *   - Power                              -> 3.7V 18650 + TP4056 + 5V Boost
  *   - Real-Time Display                  -> MediKit Android App via Firebase RTDB
+ *
+ * 8-Slot Customizable Mechanism:
+ *   - Each compartment (Slot 1..8) independently stores its custom medicine name,
+ *     dosage, loaded/empty state, and dispensed count in EEPROM.
+ *   - Alarms target a specific Slot (1..8) and fire offline from DS3231 RTC.
+ *     If the primary slot is empty, firmware checks other filled slots holding
+ *     the exact same medicine name (case-insensitive) before reporting empty.
+ *   - Instant "Drop Pill" commands from the app rotate directly to that slot
+ *     and cycle the 180° gate, pushing history & telemetry back immediately.
  *
  * Arduino IDE Board Settings (NodeMCU 1.0 ESP-12E):
  *   - Board          : NodeMCU 1.0 (ESP-12E Module)
@@ -40,44 +49,39 @@ extern "C" {
 // =============================================================================
 // 1. USER CONFIGURATION (Edit Wi-Fi & API Key Here — or set APIKEY via Serial)
 // =============================================================================
-constexpr char WIFI_STA_SSID[]     = "YOUR_WIFI_SSID";
-constexpr char WIFI_STA_PASS[]     = "YOUR_WIFI_PASSWORD";
+constexpr char WIFI_STA_SSID[]     = "Harshal";
+constexpr char WIFI_STA_PASS[]     = "harshal27";
 
 constexpr char FIREBASE_RTDB_URL[] = "https://medkit-1-default-rtdb.firebaseio.com";
 constexpr char FIREBASE_DB_AUTH[]  = "";
 
-// Paste your permanent SMD-... key from MediKit App -> Settings -> API Key Management
-// (Or type "APIKEY SMD-..." in 115200-baud Serial Monitor anytime without reflashing)
-constexpr char USER_API_KEY[]      = "CHANGE_ME_USER_API_KEY";
+// IMPORTANT: Paste your permanent SMD-... key from MediKit App -> Settings -> API Key Management
+// (Or type "APIKEY SMD-..." in 115200-baud Serial Monitor anytime without reflashing!)
+constexpr char USER_API_KEY[]      = "SMD-8FA940A732403AAE8E12";
 constexpr char DEVICE_ID[]         = "MEDI_001";
 
 // =============================================================================
-// 2. HARDWARE PINS & CONSTANTS (Explicit ESP8266 GPIOs — works on BOTH
-//    "NodeMCU 1.0 (ESP-12E)" AND "Generic ESP8266 Module (DOUT)")
+// 2. HARDWARE PINS & 8-SLOT CONSTANTS (Explicit ESP8266 GPIOs)
 // =============================================================================
-// IMPORTANT: Never use LED_BUILTIN directly! On "Generic ESP8266 Module",
-// LED_BUILTIN maps to GPIO 1 (UART0 TX), which breaks Serial Monitor output!
 constexpr uint8_t PIN_I2C_SDA      = 4;  // NodeMCU D2 (GPIO 4)  -> DS3231 RTC SDA
 constexpr uint8_t PIN_I2C_SCL      = 5;  // NodeMCU D1 (GPIO 5)  -> DS3231 RTC SCL
 constexpr uint8_t PIN_SERVO_ROTATE = 14; // NodeMCU D5 (GPIO 14) -> 360° Wheel Servo
 constexpr uint8_t PIN_SERVO_GATE   = 13; // NodeMCU D7 (GPIO 13) -> 180° Lid/Slot Servo
 constexpr uint8_t PIN_STATUS_LED   = 2;  // NodeMCU D4 (GPIO 2)  -> ESP-12E Blue LED (Active LOW)
 
-constexpr uint8_t NUM_MEDICINES      = 3;
-constexpr uint8_t SLOTS_PER_MEDICINE = 4;
-constexpr uint8_t NUM_SLOTS          = NUM_MEDICINES * SLOTS_PER_MEDICINE; // 12 slots (3x4)
+constexpr uint8_t NUM_SLOTS          = 8;  // 8 customizable physical slots (45° each)
 constexpr uint8_t MAX_ALARMS         = 16;
 constexpr uint8_t MAX_SKIP_DATES     = 4;
-constexpr uint8_t MAX_SLOT_JOBS      = 12;
+constexpr uint8_t MAX_SLOT_JOBS      = 8;
 constexpr uint8_t MAX_PENDING_EVENTS = 12;
 
 // Servo Calibration (360° Wheel Servo + 180° Gate Servo)
 constexpr int SERVO_MIN_PULSE_US             = 500;
 constexpr int SERVO_MAX_PULSE_US             = 2400;
 constexpr int SERVO_360_STOP_US              = 1500; // Neutral stop for 360° servo
-constexpr int SERVO_360_CW_US                = 1320; // Clockwise rotation speed
-constexpr int SERVO_360_CCW_US               = 1680; // Counter-clockwise rotation speed
-constexpr uint16_t DEFAULT_360_MS_PER_SLOT   = 165U; // Tune live via Serial: TUNE <ms>
+constexpr int SERVO_360_CW_US                = 1100; // Clockwise rotation (strong torque)
+constexpr int SERVO_360_CCW_US               = 1900; // Counter-clockwise rotation (strong torque)
+constexpr uint16_t DEFAULT_360_MS_PER_SLOT   = 250U; // ~45°/slot (tune via Serial: TUNE <ms>)
 constexpr unsigned long ROTOR_BRAKE_MS       = 90UL;
 constexpr unsigned long ROTOR_SETTLE_MS      = 220UL;
 
@@ -91,29 +95,35 @@ constexpr uint8_t DS3231_I2C_ADDR                  = 0x68;
 constexpr unsigned long SERIAL_BAUD_RATE           = 115200UL;
 constexpr unsigned long RTC_POLL_INTERVAL_MS       = 1000UL;
 constexpr unsigned long HEARTBEAT_LOG_INTERVAL_MS  = 10000UL;
-constexpr unsigned long FIREBASE_SYNC_INTERVAL_MS  = 5000UL;
+constexpr unsigned long FIREBASE_SYNC_INTERVAL_MS   = 2000UL;
+constexpr unsigned long CLOUD_HEARTBEAT_INTERVAL_MS = 10000UL;
+constexpr unsigned long AUTO_PAIR_INTERVAL_MS      = 5000UL;
+constexpr unsigned long APIKEY_VERIFY_INTERVAL_MS  = 60000UL;
+constexpr unsigned long CLOUD_ERR_LOG_INTERVAL_MS  = 15000UL;
 constexpr unsigned long HISTORY_RETRY_INTERVAL_MS  = 1000UL;
 constexpr uint16_t DISPENSE_WINDOW_MINUTES         = 2U;
 constexpr uint16_t HTTPS_TIMEOUT_MS                = 6000U;
 constexpr uint32_t MIN_TLS_FREE_HEAP               = 18000UL;
+constexpr int32_t DEFAULT_TZ_OFFSET_SEC            = 19800; // IST (UTC+05:30) fallback until app sync
 constexpr size_t EEPROM_SIZE                       = 2048U;
-constexpr uint16_t EEPROM_MAGIC                    = 0x4D56U;
+constexpr uint16_t EEPROM_MAGIC                    = 0x4D58U; // 'MX' — v3.0 8-slot layout
 
 // =============================================================================
-// 3. DATA STRUCTURES & GLOBAL STATE (Minimized RAM, Zero Risky Global Ctors)
+// 3. DATA STRUCTURES & GLOBAL STATE (Static Buffers, Zero Heap Fragmentation)
 // =============================================================================
-struct MedicineData {
-  char name[20];
-  uint8_t remainingQty; // 0..4
-  uint16_t givenQty;    // Total pills dispensed (analytics)
+struct SlotData {
+  char name[20];      // Custom medicine name ("" if unassigned)
+  char dosage[12];    // Optional dosage string (e.g., "500mg")
+  uint8_t filled;     // 0 = empty/dispensed, 1 = loaded
+  uint16_t givenQty;  // Total pills dispensed from this slot
 };
 
 struct AlarmEntry {
   char alarmKey[24];
-  uint8_t medicineId;   // 1..3
-  uint8_t hour;         // 0..23
-  uint8_t minute;       // 0..59
-  uint8_t quantity;     // 1..4
+  uint8_t slotNumber;   // Primary target compartment (1..8)
+  uint8_t hour;         // 0..23 (local wall-clock time)
+  uint8_t minute;       // 0..59 (local wall-clock time)
+  uint8_t quantity;     // 1..8
   uint8_t enabled;      // 0 or 1
   uint8_t skipCount;    // 0..MAX_SKIP_DATES
   char skipDates[MAX_SKIP_DATES][11]; // "YYYY-MM-DD"
@@ -124,28 +134,28 @@ struct PersistedState {
   uint16_t year;
   uint8_t month;
   uint8_t day;
-  uint16_t slotFilledMask; // 12 bits: bit 0 = Slot 1 ... bit 11 = Slot 12
-  uint16_t triggeredMask;  // 16 bits for daily alarm deduplication
-  uint16_t servoMsPerSlot; // 360° servo calibration (ms per 30° slot)
+  uint8_t slotFilledMask;       // 8 bits: bit 0 = Slot 1 ... bit 7 = Slot 8
+  uint16_t triggeredMask;       // 16 bits for daily alarm deduplication
+  uint16_t servoMsPerSlot;      // 360° servo calibration (ms per 45° slot)
   uint8_t alarmCount;
-  uint32_t syncedRevision; // Confirms latest mobile alarm sync revision
-  char apiKey[32];         // Permanent user API key ("SMD-...")
-  MedicineData medicines[NUM_MEDICINES];
+  uint32_t syncedRevision;      // Confirms latest alarm sync revision from app
+  uint32_t syncedSlotsRevision; // Confirms latest 8-slot medicine assignment revision
+  int32_t tzOffsetSec;          // Local timezone offset from UTC in seconds
+  char apiKey[32];              // Permanent user API key ("SMD-...")
+  SlotData slots[NUM_SLOTS];
   AlarmEntry alarms[MAX_ALARMS];
   uint8_t checksum;
 };
 static_assert(sizeof(PersistedState) <= EEPROM_SIZE, "PersistedState exceeds EEPROM_SIZE");
 
 struct SlotJob {
-  uint8_t slotIdx; // 0..11
-  uint8_t medIdx;  // 0..2
+  uint8_t slotIdx; // 0..7
   char source[16];
 };
 
 struct PendingHistoryEvent {
-  uint8_t medicineId;
-  char medicineName[20];
   uint8_t slotNumber;
+  char medicineName[20];
   uint8_t scheduledQty;
   uint8_t dispensedQty;
   char source[16];
@@ -164,9 +174,18 @@ enum ServoState : uint8_t {
   SERVO_DONE
 };
 
+enum CloudState : uint8_t {
+  CLOUD_NO_KEY = 0,
+  CLOUD_WAIT_WIFI,
+  CLOUD_SYNCING,
+  CLOUD_OK,
+  CLOUD_REVOKED,
+  CLOUD_ERROR
+};
+
 // Hardware & Runtime Globals
 RTC_DS3231 rtc;
-uint32_t rtcUnixTime = 1796428800UL; // 2026-12-05 00:00:00 UTC fallback
+uint32_t rtcUnixTime = 1797724800UL; // 2026-12-20 00:00:00 fallback
 bool i2cBusReady = false;
 bool rtcHealthy = false;
 unsigned long lastRtcPollMs = 0;
@@ -175,16 +194,17 @@ DateTime currentRtcNow() {
   return DateTime(rtcUnixTime);
 }
 
-Servo rotorServo; // 360° continuous rotation servo (D5)
-Servo gateServo;  // 180° positional gate servo (D7)
+Servo rotorServo; // 360° continuous rotation servo (D5 / GPIO 14)
+Servo gateServo;  // 180° positional gate servo (D7 / GPIO 13)
 ServoState servoState = SERVO_IDLE;
 uint8_t currentSlotIdx = 0;
 int8_t activeSlot = -1;
+bool rotorInvertDir = false;
 unsigned long rotationDurationMs = 0;
 unsigned long servoStateMs = 0;
 
 PersistedState state{};
-AlarmEntry parsedAlarmsScratch[MAX_ALARMS]{}; // Kept global to protect 4 KB ESP8266 stack
+AlarmEntry parsedAlarmsScratch[MAX_ALARMS]{}; // Global to protect 4 KB ESP8266 stack
 
 SlotJob jobQueue[MAX_SLOT_JOBS]{};
 uint8_t jobHead = 0, jobTail = 0, jobCount = 0;
@@ -195,14 +215,22 @@ uint8_t eventHead = 0, eventTail = 0, eventCount = 0;
 
 // Shared static buffers for zero-fragmentation HTTP/JSON formatting
 char urlBuf[256];
-char jsonBuf[384];
+char jsonBuf[512];
 
 bool wifiConfigured = false;
 bool wifiWasConnected = false;
 bool forceCloudSync = false;
 bool apiKeyRevoked = false;
 bool serialHeartbeatEnabled = true;
+CloudState cloudState = CLOUD_NO_KEY;
+int lastHttpCode = 0;
 unsigned long lastCloudSyncMs = 0;
+unsigned long lastCloudHeartbeatMs = 0;
+unsigned long lastAutoPairMs = 0;
+uint32_t lastAppliedRtcSyncEpoch = 0;
+uint8_t cloudFailCount = 0;
+unsigned long lastKeyVerifyMs = 0;
+unsigned long lastCloudErrLogMs = 0;
 unsigned long lastHistoryPushMs = 0;
 unsigned long lastHeartbeatLogMs = 0;
 unsigned long lastLedMs = 0;
@@ -217,7 +245,7 @@ size_t serialLen = 0;
 // =============================================================================
 void setStatusLed(bool on) {
   ledState = on;
-  digitalWrite(PIN_STATUS_LED, on ? LOW : HIGH); // NodeMCU LED_BUILTIN is active LOW
+  digitalWrite(PIN_STATUS_LED, on ? LOW : HIGH); // Active LOW
 }
 
 void blinkStartupLed() {
@@ -233,15 +261,16 @@ void blinkStartupLed() {
 void updateStatusLed() {
   unsigned long nowMs = millis();
   if (servoState != SERVO_IDLE) {
-    // Fast blink while actively dispensing
     if (nowMs - lastLedMs >= 150UL) {
       lastLedMs = nowMs;
       setStatusLed(!ledState);
     }
     return;
   }
-  // Idle heartbeat: 60 ms flash every 2000 ms (proves MCU is alive even without Serial)
-  unsigned long interval = ledState ? 60UL : 1940UL;
+  // Double-quick feel when cloud is OK, slow heartbeat otherwise
+  unsigned long onMs = (cloudState == CLOUD_OK) ? 120UL : 50UL;
+  unsigned long offMs = (cloudState == CLOUD_OK) ? 1880UL : 1950UL;
+  unsigned long interval = ledState ? onMs : offMs;
   if (nowMs - lastLedMs >= interval) {
     lastLedMs = nowMs;
     setStatusLed(!ledState);
@@ -263,6 +292,37 @@ void escapeJsonString(const char* src, char* dst, size_t dstSize) {
   dst[out] = '\0';
 }
 
+const char* slotDisplayName(uint8_t slotIdx) {
+  if (slotIdx < NUM_SLOTS && state.slots[slotIdx].name[0] != '\0') {
+    return state.slots[slotIdx].name;
+  }
+  return "Unassigned";
+}
+
+void logCloudError(const __FlashStringHelper* op, int code) {
+  lastHttpCode = code;
+  if (cloudFailCount < 255) ++cloudFailCount;
+  if (code == 401 || code == 403) {
+    cloudState = CLOUD_REVOKED;
+  } else if (cloudFailCount >= 3) {
+    cloudState = CLOUD_ERROR;
+  }
+  unsigned long nowMs = millis();
+  if (nowMs - lastCloudErrLogMs >= CLOUD_ERR_LOG_INTERVAL_MS || lastCloudErrLogMs == 0) {
+    lastCloudErrLogMs = nowMs;
+    Serial.print(F("[CLOUD] "));
+    Serial.print(op);
+    Serial.print(F(" failed (HTTP/ERR="));
+    Serial.print(code);
+    if (code == 401 || code == 403) {
+      Serial.print(F(" — check Firebase RTDB rules / API key"));
+    } else if (code < 0) {
+      Serial.print(F(" — TLS/network timeout"));
+    }
+    Serial.println(F(")"));
+  }
+}
+
 // =============================================================================
 // 5. EEPROM PERSISTENCE HELPERS (Single Buffer, XOR Checksummed)
 // =============================================================================
@@ -282,22 +342,36 @@ bool isValidState(const PersistedState& s) {
          s.servoMsPerSlot >= 30U && s.servoMsPerSlot <= 2000U &&
          s.year >= 2024U && s.year <= 2099U &&
          s.month >= 1U && s.month <= 12U &&
-         s.day >= 1U && s.day <= 31U;
+         s.day >= 1U && s.day <= 31U &&
+         s.tzOffsetSec >= -50400 && s.tzOffsetSec <= 50400;
 }
 
-void recomputeRemainingCounts() {
-  for (uint8_t m = 0; m < NUM_MEDICINES; ++m) {
-    uint8_t cnt = 0;
-    uint8_t start = m * SLOTS_PER_MEDICINE;
-    for (uint8_t off = 0; off < SLOTS_PER_MEDICINE; ++off) {
-      if ((state.slotFilledMask & (1U << (start + off))) != 0) ++cnt;
-    }
-    state.medicines[m].remainingQty = cnt;
+void rebuildMaskFromSlots() {
+  uint8_t mask = 0;
+  for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+    if (state.slots[i].filled) mask |= static_cast<uint8_t>(1U << i);
   }
+  state.slotFilledMask = mask;
+}
+
+void applyMaskToSlots(uint8_t mask) {
+  state.slotFilledMask = mask;
+  for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+    state.slots[i].filled = ((mask & (1U << i)) != 0) ? 1U : 0U;
+  }
+}
+
+uint8_t countFilledSlots() {
+  uint8_t cnt = 0;
+  for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+    if (state.slots[i].filled) ++cnt;
+  }
+  return cnt;
 }
 
 void saveState() {
   state.magic = EEPROM_MAGIC;
+  rebuildMaskFromSlots();
   state.checksum = computeChecksum(state);
   EEPROM.put(0, state);
   EEPROM.commit();
@@ -305,22 +379,33 @@ void saveState() {
 }
 
 void initDefaultState() {
-  DateTime seed = rtcHealthy ? currentRtcNow() : DateTime(2026, 12, 5, 0, 0, 0);
+  DateTime seed = rtcHealthy ? currentRtcNow() : DateTime(2026, 12, 20, 0, 0, 0);
   memset(&state, 0, sizeof(state));
   state.magic = EEPROM_MAGIC;
   state.year = seed.year();
   state.month = seed.month();
   state.day = seed.day();
-  state.slotFilledMask = 0x0FFFU; // All 12 slots loaded by default
   state.triggeredMask = 0;
   state.servoMsPerSlot = DEFAULT_360_MS_PER_SLOT;
   state.syncedRevision = 0;
+  state.syncedSlotsRevision = 0;
+  state.tzOffsetSec = DEFAULT_TZ_OFFSET_SEC;
   snprintf(state.apiKey, sizeof(state.apiKey), "%s", USER_API_KEY);
 
-  snprintf(state.medicines[0].name, sizeof(MedicineData::name), "Paracetamol");
-  snprintf(state.medicines[1].name, sizeof(MedicineData::name), "Probiotic");
-  snprintf(state.medicines[2].name, sizeof(MedicineData::name), "Vitamin D3");
-  recomputeRemainingCounts();
+  // Sensible starter names matching Android App defaults (Slots 4..8 empty & ready to customize)
+  snprintf(state.slots[0].name, sizeof(SlotData::name), "Paracetamol");
+  snprintf(state.slots[0].dosage, sizeof(SlotData::dosage), "500mg");
+  state.slots[0].filled = 1;
+
+  snprintf(state.slots[1].name, sizeof(SlotData::name), "Probiotic");
+  snprintf(state.slots[1].dosage, sizeof(SlotData::dosage), "250mg");
+  state.slots[1].filled = 1;
+
+  snprintf(state.slots[2].name, sizeof(SlotData::name), "Vitamin D3");
+  snprintf(state.slots[2].dosage, sizeof(SlotData::dosage), "1000IU");
+  state.slots[2].filled = 1;
+
+  rebuildMaskFromSlots();
   state.alarmCount = 0;
   saveState();
 }
@@ -329,16 +414,18 @@ void loadState() {
   EEPROM.begin(EEPROM_SIZE);
   EEPROM.get(0, state);
   if (isValidState(state)) {
-    recomputeRemainingCounts();
-    Serial.print(F("[EEPROM] Loaded (mask=0x"));
+    rebuildMaskFromSlots();
+    Serial.print(F("[EEPROM] Loaded 8-slot state (mask=0x"));
     Serial.print(state.slotFilledMask, HEX);
-    Serial.print(F(", alarms="));
+    Serial.print(F(", loaded="));
+    Serial.print(countFilledSlots());
+    Serial.print(F("/8, alarms="));
     Serial.print(state.alarmCount);
     Serial.print(F(", tune="));
     Serial.print(state.servoMsPerSlot);
     Serial.println(F(" ms/slot)"));
   } else {
-    Serial.println(F("[EEPROM] Initializing default 12-slot Dual-Servo state."));
+    Serial.println(F("[EEPROM] Initializing default 8-slot v3.0 state."));
     initDefaultState();
   }
 }
@@ -383,14 +470,13 @@ void pollRtcNow() {
 }
 
 void initRtc() {
-  // Verify SDA/SCL are not shorted LOW before starting I2C (prevents bus lockups)
   pinMode(PIN_I2C_SDA, INPUT_PULLUP);
   pinMode(PIN_I2C_SCL, INPUT_PULLUP);
   delay(5);
   if (digitalRead(PIN_I2C_SDA) == LOW || digitalRead(PIN_I2C_SCL) == LOW) {
     i2cBusReady = false;
     rtcHealthy = false;
-    Serial.println(F("[RTC] WARNING: D2(SDA) or D1(SCL) stuck LOW — check RTC wiring! Skipping I2C."));
+    Serial.println(F("[RTC] WARNING: D2(SDA) or D1(SCL) stuck LOW — check RTC wiring!"));
     return;
   }
 
@@ -432,10 +518,9 @@ bool setRtcDateTime(const DateTime& dt) {
 }
 
 // =============================================================================
-// 7. DUAL-SERVO CONTROLLER (360° Compartment Servo + 180° Lid/Slot Gate Servo)
+// 7. DUAL-SERVO CONTROLLER (360° 8-Slot Wheel + 180° Lid/Slot Gate)
 // =============================================================================
 void initServos() {
-  // Keep both servo signal pins LOW & detached at boot to avoid USB brownout spikes
   pinMode(PIN_SERVO_ROTATE, OUTPUT);
   digitalWrite(PIN_SERVO_ROTATE, LOW);
   pinMode(PIN_SERVO_GATE, OUTPUT);
@@ -443,7 +528,7 @@ void initServos() {
   currentSlotIdx = 0;
   activeSlot = -1;
   servoState = SERVO_IDLE;
-  Serial.println(F("[SERVO] Ready & detached (D5=360° Wheel, D7=180° Gate)."));
+  Serial.println(F("[SERVO] Ready & detached (D5=360° 8-Slot Wheel, D7=180° Gate)."));
 }
 
 bool isDispenserBusy() {
@@ -462,7 +547,7 @@ bool startDispenseSlot(uint8_t slotIdx) {
 
   activeSlot = static_cast<int8_t>(slotIdx);
 
-  // Shortest-path slot delta in [-6, +6]
+  // Shortest-path slot delta in [-4, +4] for 8-slot wheel
   int8_t diff = static_cast<int8_t>(slotIdx) - static_cast<int8_t>(currentSlotIdx);
   int8_t half = static_cast<int8_t>(NUM_SLOTS / 2);
   if (diff > half) diff -= static_cast<int8_t>(NUM_SLOTS);
@@ -473,16 +558,25 @@ bool startDispenseSlot(uint8_t slotIdx) {
   servoStateMs = millis();
 
   if (slotsToMove > 0) {
-    int pulseUs = (diff > 0) ? SERVO_360_CW_US : SERVO_360_CCW_US;
+    bool moveCw = rotorInvertDir ? (diff < 0) : (diff > 0);
+    int pulseUs = moveCw ? SERVO_360_CW_US : SERVO_360_CCW_US;
     rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
     rotorServo.writeMicroseconds(pulseUs);
     servoState = SERVO_ROTATING;
-    Serial.print(F("[ROTOR-360] Moving "));
+    Serial.print(F("[ROTOR-360] Slot "));
+    Serial.print(currentSlotIdx + 1);
+    Serial.print(F(" -> Slot "));
+    Serial.print(slotIdx + 1);
+    Serial.print(F(" ("));
+    Serial.print(slotDisplayName(slotIdx));
+    Serial.print(F(") | "));
+    Serial.print(moveCw ? F("CW +") : F("CCW -"));
+    Serial.print(static_cast<int>(slotsToMove) * 45);
+    Serial.print(F("° ("));
     Serial.print(slotsToMove);
-    Serial.print(F(" slot(s) ("));
+    Serial.print(F(" step, "));
     Serial.print(rotationDurationMs);
-    Serial.print(F(" ms) -> Slot "));
-    Serial.println(slotIdx + 1);
+    Serial.println(F(" ms)"));
   } else {
     servoState = SERVO_ROTOR_SETTLE;
     Serial.print(F("[ROTOR-360] Already aligned on Slot "));
@@ -520,7 +614,7 @@ void updateServos() {
         gateServo.write(GATE_OPEN_ANGLE);
         servoState = SERVO_GATE_OPEN;
         servoStateMs = nowMs;
-        Serial.print(F("[GATE-180] Opened lid/slot gate for Slot "));
+        Serial.print(F("[GATE-180] Opened gate for Slot "));
         Serial.println(activeSlot + 1);
       }
       break;
@@ -538,7 +632,7 @@ void updateServos() {
         gateServo.detach();
         digitalWrite(PIN_SERVO_GATE, LOW);
         servoState = SERVO_DONE;
-        Serial.print(F("[GATE-180] Closed lid/slot gate for Slot "));
+        Serial.print(F("[GATE-180] Closed gate for Slot "));
         Serial.println(activeSlot + 1);
       }
       break;
@@ -585,7 +679,7 @@ void jogRotorMs(int32_t signedMs) {
 }
 
 // =============================================================================
-// 8. SCHEDULER & OFFLINE ALARM QUEUE
+// 8. SCHEDULER & OFFLINE ALARM QUEUE (Per-Slot Medicine Matching)
 // =============================================================================
 const char* dispensingStatusString() {
   if (!rtcHealthy) return "rtc_error";
@@ -629,45 +723,59 @@ void pushPendingEvent(const PendingHistoryEvent& ev) {
   ++eventCount;
 }
 
-bool enqueueMedicineDispense(uint8_t medIdx, uint8_t qty, const char* source) {
-  if (medIdx >= NUM_MEDICINES || qty == 0) return false;
-  uint8_t startSlot = medIdx * SLOTS_PER_MEDICINE;
+// Queues primary slotNumber (1..8). For qty > 1 or empty scheduled slot,
+// matches additional filled slots with the exact same medicine name.
+bool enqueueSlotDispense(uint8_t slotNumber, uint8_t qty, const char* source, bool allowEmptyPrimary) {
+  if (slotNumber < 1 || slotNumber > NUM_SLOTS || qty == 0) return false;
+  uint8_t primaryIdx = static_cast<uint8_t>(slotNumber - 1U);
+  const char* targetName = state.slots[primaryIdx].name;
   uint8_t queued = 0;
 
-  for (uint8_t off = 0; off < SLOTS_PER_MEDICINE && queued < qty; ++off) {
-    uint8_t slotIdx = startSlot + off;
-    if ((state.slotFilledMask & (1U << slotIdx)) != 0 && !isSlotQueued(slotIdx)) {
-      SlotJob j{};
-      j.slotIdx = slotIdx;
-      j.medIdx = medIdx;
-      snprintf(j.source, sizeof(j.source), "%s", source ? source : "manual_app");
-      pushSlotJob(j);
-      ++queued;
+  if ((state.slots[primaryIdx].filled || allowEmptyPrimary) && !isSlotQueued(primaryIdx)) {
+    SlotJob j{};
+    j.slotIdx = primaryIdx;
+    snprintf(j.source, sizeof(j.source), "%s", source ? source : "manual_app");
+    pushSlotJob(j);
+    ++queued;
+  }
+
+  // Fill remaining quantity (or fallback if primary slot empty) from matching medicine slots
+  if (queued < qty && targetName[0] != '\0') {
+    for (uint8_t i = 0; i < NUM_SLOTS && queued < qty; ++i) {
+      if (i == primaryIdx) continue;
+      if (state.slots[i].filled &&
+          !isSlotQueued(i) &&
+          strcasecmp(state.slots[i].name, targetName) == 0) {
+        SlotJob j{};
+        j.slotIdx = i;
+        snprintf(j.source, sizeof(j.source), "%s", source ? source : "rtc_alarm");
+        pushSlotJob(j);
+        ++queued;
+      }
     }
   }
+
   if (queued == 0) {
-    Serial.print(F("[SCHED] Medicine "));
-    Serial.print(medIdx + 1);
-    Serial.println(F(" has 0 pills left!"));
+    Serial.print(F("[SCHED] Slot "));
+    Serial.print(slotNumber);
+    Serial.print(F(" ("));
+    Serial.print(slotDisplayName(primaryIdx));
+    Serial.println(F(") is empty — no filled matching slot available!"));
     return false;
   }
   return true;
 }
 
 void handleSlotCompleted(uint8_t slotIdx) {
-  uint8_t medIdx = (slotIdx < NUM_SLOTS) ? (slotIdx / SLOTS_PER_MEDICINE) : 0;
   if (slotIdx < NUM_SLOTS) {
-    state.slotFilledMask &= static_cast<uint16_t>(~(1U << slotIdx));
-    recomputeRemainingCounts();
-    ++state.medicines[medIdx].givenQty;
+    state.slots[slotIdx].filled = 0;
+    ++state.slots[slotIdx].givenQty;
     saveState();
   }
 
   PendingHistoryEvent ev{};
-  ev.medicineId = medIdx + 1U;
-  memcpy(ev.medicineName, state.medicines[medIdx].name, sizeof(ev.medicineName));
-  ev.medicineName[sizeof(ev.medicineName) - 1] = '\0';
-  ev.slotNumber = slotIdx + 1U;
+  ev.slotNumber = static_cast<uint8_t>(slotIdx + 1U);
+  snprintf(ev.medicineName, sizeof(ev.medicineName), "%s", slotDisplayName(slotIdx));
   ev.scheduledQty = 1U;
   ev.dispensedQty = 1U;
   snprintf(ev.source, sizeof(ev.source), "%s", activeJob.source[0] ? activeJob.source : "rtc_alarm");
@@ -677,7 +785,7 @@ void handleSlotCompleted(uint8_t slotIdx) {
     snprintf(ev.dateStr, sizeof(ev.dateStr), "%04u-%02u-%02u", nowDt.year(), nowDt.month(), nowDt.day());
     ev.epochSec = rtcUnixTime;
   } else {
-    snprintf(ev.dateStr, sizeof(ev.dateStr), "2026-12-05");
+    snprintf(ev.dateStr, sizeof(ev.dateStr), "2026-12-20");
     ev.epochSec = 0;
   }
 
@@ -686,12 +794,11 @@ void handleSlotCompleted(uint8_t slotIdx) {
   Serial.print(F("[DROP] Slot "));
   Serial.print(slotIdx + 1);
   Serial.print(F(" ("));
-  Serial.print(state.medicines[medIdx].name);
+  Serial.print(ev.medicineName);
   Serial.println(F(") dispensed — queued for App telemetry."));
 }
 
 void updateScheduler() {
-  // 1. Finish completed dispense cycle
   if (servoState == SERVO_DONE && activeSlot >= 0) {
     uint8_t finishedSlot = static_cast<uint8_t>(activeSlot);
     activeSlot = -1;
@@ -699,7 +806,6 @@ void updateScheduler() {
     handleSlotCompleted(finishedSlot);
   }
 
-  // 2. Start next queued slot job
   if (!isDispenserBusy() && jobCount > 0) {
     activeJob = popSlotJob();
     if (startDispenseSlot(activeJob.slotIdx)) {
@@ -719,7 +825,7 @@ void updateScheduler() {
     saveState();
   }
 
-  // 3. Evaluate RTC alarms offline (honoring YYYY-MM-DD skipDates)
+  // Evaluate offline RTC alarms (honoring YYYY-MM-DD skipDates)
   if (!isDispenserBusy() && jobCount == 0) {
     char todayBuf[16];
     snprintf(todayBuf, sizeof(todayBuf), "%04u-%02u-%02u", nowDt.year(), nowDt.month(), nowDt.day());
@@ -727,7 +833,7 @@ void updateScheduler() {
 
     for (uint8_t i = 0; i < state.alarmCount && i < MAX_ALARMS; ++i) {
       const AlarmEntry& a = state.alarms[i];
-      if (!a.enabled || a.medicineId < 1 || a.medicineId > NUM_MEDICINES) continue;
+      if (!a.enabled || a.slotNumber < 1 || a.slotNumber > NUM_SLOTS) continue;
       if (isAlarmTriggeredToday(i)) continue;
 
       uint16_t tgtMin = static_cast<uint16_t>(a.hour) * 60U + a.minute;
@@ -747,7 +853,7 @@ void updateScheduler() {
           Serial.println(todayBuf);
           continue;
         }
-        enqueueMedicineDispense(static_cast<uint8_t>(a.medicineId - 1U), a.quantity, "rtc_alarm");
+        enqueueSlotDispense(a.slotNumber, a.quantity, "rtc_alarm", false);
         break;
       }
     }
@@ -755,7 +861,7 @@ void updateScheduler() {
 }
 
 // =============================================================================
-// 9. REAL-TIME FIREBASE RTDB TELEMETRY (Zero-Fragmentation + Filtered Stream)
+// 9. REAL-TIME FIREBASE RTDB TELEMETRY (Optimized TLS + Clear Diagnostics)
 // =============================================================================
 bool checkWifiConfigured() {
   return strlen(WIFI_STA_SSID) > 0 && strcmp(WIFI_STA_SSID, "YOUR_WIFI_SSID") != 0;
@@ -796,19 +902,43 @@ bool hasEnoughHeapForTls() {
   return true;
 }
 
+int httpsPatchJson(const char* url, const char* body, const __FlashStringHelper* opName) {
+  BearSSL::WiFiClientSecure client;
+  client.setInsecure();
+  client.setBufferSizes(2048, 1024);
+  client.setTimeout(HTTPS_TIMEOUT_MS);
+
+  HTTPClient https;
+  https.setTimeout(HTTPS_TIMEOUT_MS);
+  https.setReuse(false);
+  if (!https.begin(client, url)) {
+    logCloudError(opName, -100);
+    return -100;
+  }
+  https.addHeader(F("Content-Type"), F("application/json"));
+  int code = https.PATCH(reinterpret_cast<uint8_t*>(const_cast<char*>(body)), strlen(body));
+  https.end();
+  client.stop();
+  yield();
+
+  if (code < 200 || code >= 300) {
+    logCloudError(opName, code);
+  }
+  return code;
+}
+
 void initWifiAndCloud() {
-  WiFi.persistent(false); // Prevents flash wear & boot-time flash corruption
+  WiFi.persistent(false);
   wifiConfigured = checkWifiConfigured();
 
   if (wifiConfigured) {
     WiFi.mode(WIFI_STA);
-    WiFi.setOutputPower(12.0f); // Match 12 dBm cap for USB/Li-ion stability
+    WiFi.setOutputPower(12.0f);
     WiFi.setAutoReconnect(true);
     WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
     Serial.print(F("[WIFI] Connecting to "));
     Serial.println(WIFI_STA_SSID);
   } else {
-    // Power down Wi-Fi radio while placeholder SSID is active (saves power & avoids USB spikes)
     WiFi.mode(WIFI_OFF);
     WiFi.forceSleepBegin();
     delay(1);
@@ -816,7 +946,14 @@ void initWifiAndCloud() {
   }
 
   if (!isFirebaseReady()) {
-    Serial.println(F("[APIKEY] Paste SMD-... key in code or type: APIKEY SMD-..."));
+    cloudState = CLOUD_NO_KEY;
+    Serial.println(F("================================================="));
+    Serial.println(F("[ACTION REQUIRED] App sync is PAUSED (no API key)!"));
+    Serial.println(F("Open MediKit App -> Settings -> Copy API Key"));
+    Serial.println(F("Then type in Serial Monitor: APIKEY SMD-..."));
+    Serial.println(F("================================================="));
+  } else {
+    cloudState = CLOUD_WAIT_WIFI;
   }
 }
 
@@ -843,12 +980,17 @@ bool verifyApiKeyActive() {
   client.stop();
   yield();
 
-  if (code != HTTP_CODE_OK) return true;
+  if (code == 401 || code == 403) {
+    logCloudError(F("APIKEY check"), code);
+    return false;
+  }
+  if (code != HTTP_CODE_OK) return true; // Transient failure — proceed to sync attempt
   if (revoked) {
     if (!apiKeyRevoked) {
       Serial.println(F("[APIKEY] Key revoked in App! Update via: APIKEY <new_key>"));
     }
     apiKeyRevoked = true;
+    cloudState = CLOUD_REVOKED;
     return false;
   }
   apiKeyRevoked = false;
@@ -866,36 +1008,35 @@ bool sendTelemetryHeartbeat() {
              nowDt.hour(), nowDt.minute(), nowDt.second());
   }
 
-  snprintf(jsonBuf, sizeof(jsonBuf),
-           "{\"online\":true,\"lastSeenMs\":{\".sv\":\"timestamp\"},"
-           "\"rtcTime\":\"%s\",\"dispensingState\":\"%s\","
-           "\"slotFilledMask\":%u,\"currentSlot\":%u,"
-           "\"syncedAlarmCount\":%u,\"syncedRevision\":%lu,"
-           "\"wifiRssi\":%d,\"pendingOfflineEvents\":%u}",
-           rtcBuf, dispensingStatusString(),
-           static_cast<unsigned>(state.slotFilledMask & 0x0FFFU),
-           static_cast<unsigned>(currentSlotNumber()),
-           static_cast<unsigned>(state.alarmCount),
-           static_cast<unsigned long>(state.syncedRevision),
-           static_cast<int>(WiFi.RSSI()),
-           static_cast<unsigned>(eventCount));
+  int n = snprintf(jsonBuf, sizeof(jsonBuf),
+                   "{\"online\":true,\"lastSeenMs\":{\".sv\":\"timestamp\"},"
+                   "\"rtcTime\":\"%s\",\"dispensingState\":\"%s\","
+                   "\"slotFilledMask\":%u,\"currentSlot\":%u,"
+                   "\"totalSlots\":%u,\"syncedAlarmCount\":%u,"
+                   "\"syncedRevision\":%lu,\"slotsRevision\":%lu,"
+                   "\"wifiRssi\":%d,\"pendingOfflineEvents\":%u}",
+                   rtcBuf, dispensingStatusString(),
+                   static_cast<unsigned>(state.slotFilledMask),
+                   static_cast<unsigned>(currentSlotNumber()),
+                   static_cast<unsigned>(NUM_SLOTS),
+                   static_cast<unsigned>(state.alarmCount),
+                   static_cast<unsigned long>(state.syncedRevision),
+                   static_cast<unsigned long>(state.syncedSlotsRevision),
+                   static_cast<int>(WiFi.RSSI()),
+                   static_cast<unsigned>(eventCount));
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(jsonBuf)) return false;
 
-  BearSSL::WiFiClientSecure client;
-  client.setInsecure();
-  client.setBufferSizes(2048, 1024);
-  client.setTimeout(HTTPS_TIMEOUT_MS);
-
-  HTTPClient https;
-  https.setTimeout(HTTPS_TIMEOUT_MS);
-  https.setReuse(false);
-  if (!https.begin(client, urlBuf)) return false;
-  https.addHeader(F("Content-Type"), F("application/json"));
-
-  int code = https.PATCH(reinterpret_cast<uint8_t*>(jsonBuf), strlen(jsonBuf));
-  https.end();
-  client.stop();
-  yield();
-  return (code >= 200 && code < 300);
+  int code = httpsPatchJson(urlBuf, jsonBuf, F("Heartbeat"));
+  if (code >= 200 && code < 300) {
+    lastHttpCode = code;
+    cloudFailCount = 0;
+    if (cloudState != CLOUD_OK) {
+      Serial.println(F("[CLOUD] Synced with MediKit App! (RTC status = GREEN)"));
+    }
+    cloudState = CLOUD_OK;
+    return true;
+  }
+  return false;
 }
 
 bool pushHistoryEvent(const PendingHistoryEvent& ev) {
@@ -905,12 +1046,11 @@ bool pushHistoryEvent(const PendingHistoryEvent& ev) {
   escapeJsonString(ev.medicineName, escapedName, sizeof(escapedName));
 
   snprintf(jsonBuf, sizeof(jsonBuf),
-           "{\"medicineId\":%u,\"medicineName\":\"%s\",\"slotNumber\":%u,"
+           "{\"slotNumber\":%u,\"medicineName\":\"%s\","
            "\"scheduledQty\":%u,\"dispensedQty\":%u,\"source\":\"%s\","
            "\"status\":\"%s\",\"dateStr\":\"%s\","
            "\"timestampMs\":{\".sv\":\"timestamp\"}}",
-           static_cast<unsigned>(ev.medicineId), escapedName,
-           static_cast<unsigned>(ev.slotNumber),
+           static_cast<unsigned>(ev.slotNumber), escapedName,
            static_cast<unsigned>(ev.scheduledQty),
            static_cast<unsigned>(ev.dispensedQty),
            ev.source, ev.status, ev.dateStr);
@@ -930,31 +1070,35 @@ bool pushHistoryEvent(const PendingHistoryEvent& ev) {
   https.end();
   client.stop();
   yield();
-  if (code < 200 || code >= 300) return false;
+  if (code < 200 || code >= 300) {
+    logCloudError(F("History POST"), code);
+    return false;
+  }
 
-  uint8_t medIdx = (ev.medicineId >= 1 && ev.medicineId <= NUM_MEDICINES) ? (ev.medicineId - 1U) : 0;
-  char medPath[24];
-  snprintf(medPath, sizeof(medPath), "/medicines/med%u", static_cast<unsigned>(ev.medicineId));
-  if (buildDispenserUrl(urlBuf, sizeof(urlBuf), medPath)) {
-    snprintf(jsonBuf, sizeof(jsonBuf), "{\"remainingQty\":%u,\"givenQty\":%u}",
-             static_cast<unsigned>(state.medicines[medIdx].remainingQty),
-             static_cast<unsigned>(state.medicines[medIdx].givenQty));
-    if (https.begin(client, urlBuf)) {
-      https.addHeader(F("Content-Type"), F("application/json"));
-      https.PATCH(reinterpret_cast<uint8_t*>(jsonBuf), strlen(jsonBuf));
-      https.end();
-      client.stop();
+  // Update the exact slot's filled & givenQty node on Firebase immediately
+  if (ev.slotNumber >= 1 && ev.slotNumber <= NUM_SLOTS) {
+    uint8_t idx = ev.slotNumber - 1U;
+    char slotPath[24];
+    snprintf(slotPath, sizeof(slotPath), "/slots/slot%u", static_cast<unsigned>(ev.slotNumber));
+    if (buildDispenserUrl(urlBuf, sizeof(urlBuf), slotPath)) {
+      snprintf(jsonBuf, sizeof(jsonBuf), "{\"filled\":%s,\"givenQty\":%u}",
+               state.slots[idx].filled ? "true" : "false",
+               static_cast<unsigned>(state.slots[idx].givenQty));
+      httpsPatchJson(urlBuf, jsonBuf, F("Slot PATCH"));
     }
   }
-  yield();
   sendTelemetryHeartbeat();
   return true;
 }
 
 void markManualCommandStatus(const char* st) {
   if (!hasEnoughHeapForTls() || !buildDispenserUrl(urlBuf, sizeof(urlBuf), "/manualCommand")) return;
-
   snprintf(jsonBuf, sizeof(jsonBuf), "{\"status\":\"%s\"}", st ? st : "failed");
+  httpsPatchJson(urlBuf, jsonBuf, F("Cmd ACK"));
+}
+
+int httpsGetJson(const char* subPath, JsonDocument& doc, const __FlashStringHelper* opName) {
+  if (!hasEnoughHeapForTls() || !buildDispenserUrl(urlBuf, sizeof(urlBuf), subPath)) return -101;
 
   BearSSL::WiFiClientSecure client;
   client.setInsecure();
@@ -964,155 +1108,192 @@ void markManualCommandStatus(const char* st) {
   HTTPClient https;
   https.setTimeout(HTTPS_TIMEOUT_MS);
   https.setReuse(false);
-  if (https.begin(client, urlBuf)) {
-    https.addHeader(F("Content-Type"), F("application/json"));
-    https.PATCH(reinterpret_cast<uint8_t*>(jsonBuf), strlen(jsonBuf));
-    https.end();
-    client.stop();
+  if (!https.begin(client, urlBuf)) {
+    logCloudError(opName, -100);
+    return -100;
   }
-  yield();
-}
 
-void pullCloudConfig() {
-  if (!hasEnoughHeapForTls() || !buildDispenserUrl(urlBuf, sizeof(urlBuf), "")) return;
-
-  // Stream + Filter: skips unbounded /history node on the fly so ESP8266 never runs out of RAM
-  JsonDocument filter;
-  filter["rtcSyncEpoch"] = true;
-  filter["alarmsRevision"] = true;
-  filter["medicines"] = true;
-  filter["status"]["slotFilledMask"] = true;
-  filter["alarms"] = true;
-  filter["manualCommand"] = true;
-
-  JsonDocument doc;
-  {
-    BearSSL::WiFiClientSecure client;
-    client.setInsecure();
-    client.setBufferSizes(4096, 512);
-    client.setTimeout(HTTPS_TIMEOUT_MS);
-
-    HTTPClient https;
-    https.useHTTP10(true); // Required for clean streaming without HTTP chunk headers
-    https.setTimeout(HTTPS_TIMEOUT_MS);
-    https.setReuse(false);
-    if (!https.begin(client, urlBuf)) return;
-
-    int code = https.GET();
-    if (code != HTTP_CODE_OK) {
-      https.end();
-      client.stop();
-      return;
-    }
-
-    DeserializationError err = deserializeJson(doc, https.getStream(), DeserializationOption::Filter(filter));
+  int code = https.GET();
+  if (code != HTTP_CODE_OK) {
     https.end();
     client.stop();
     yield();
-    if (err || doc.isNull()) return;
+    logCloudError(opName, code);
+    return code;
   }
 
-  // Auto-sync DS3231 RTC if phone timestamp differs by > 90s
-  uint32_t syncEpoch = doc["rtcSyncEpoch"] | 0UL;
-  if (syncEpoch > 1700000000UL && rtcHealthy) {
-    uint32_t localEpoch = rtcUnixTime;
-    uint32_t diff = (syncEpoch > localEpoch) ? (syncEpoch - localEpoch) : (localEpoch - syncEpoch);
-    if (diff > 90UL) {
-      setRtcDateTime(DateTime(syncEpoch));
-      Serial.println(F("[RTC] Auto-synced clock from MediKit App."));
-    }
+  String payload = https.getString();
+  https.end();
+  client.stop();
+  yield();
+
+  doc.clear();
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err) {
+    logCloudError(opName, -200);
+    return -200;
   }
+  cloudFailCount = 0;
+  if (cloudState == CLOUD_ERROR) cloudState = CLOUD_OK;
+  return HTTP_CODE_OK;
+}
+
+void pullManualCommand() {
+  JsonDocument cmdDoc;
+  if (httpsGetJson("/manualCommand", cmdDoc, F("Cmd GET")) != HTTP_CODE_OK || cmdDoc.isNull()) return;
+
+  const char* st = cmdDoc["status"] | "";
+  const char* reqId = cmdDoc["requestId"] | "";
+  uint8_t slotNum = cmdDoc["slotNumber"] | (cmdDoc["medicineId"] | 0);
+  uint8_t qty = cmdDoc["quantity"] | 1;
+  if (strcmp(st, "pending") == 0 && strlen(reqId) > 0 &&
+      strcmp(reqId, lastManualCmdId) != 0 && slotNum >= 1 && slotNum <= NUM_SLOTS) {
+    snprintf(lastManualCmdId, sizeof(lastManualCmdId), "%s", reqId);
+    bool ok = enqueueSlotDispense(slotNum, qty, "manual_app", true);
+    markManualCommandStatus(ok ? "completed" : "failed");
+  }
+}
+
+void pullCloudConfig() {
+  // Always poll tiny /manualCommand first so Drop button responds instantly
+  pullManualCommand();
 
   bool changed = false;
-  if (eventCount == 0 && jobCount == 0 && !isDispenserBusy()) {
-    for (uint8_t i = 0; i < NUM_MEDICINES; ++i) {
-      char key[8];
-      snprintf(key, sizeof(key), "med%u", static_cast<unsigned>(i + 1U));
-      JsonObject mo = doc["medicines"][key];
-      if (!mo.isNull()) {
-        const char* nm = mo["name"] | state.medicines[i].name;
-        uint16_t gq = mo["givenQty"] | state.medicines[i].givenQty;
-        if (strncmp(state.medicines[i].name, nm, sizeof(MedicineData::name)) != 0 ||
-            gq > state.medicines[i].givenQty) {
-          snprintf(state.medicines[i].name, sizeof(MedicineData::name), "%s", nm);
-          if (gq > state.medicines[i].givenQty) state.medicines[i].givenQty = gq;
-          changed = true;
-        }
-      }
+
+  // 1. Timezone-aware DS3231 RTC auto-sync (tiny 6-12 byte GETs, never touches /history)
+  JsonDocument numDoc;
+  if (httpsGetJson("/tzOffsetSec", numDoc, F("TZ GET")) == HTTP_CODE_OK && !numDoc.isNull()) {
+    int32_t cloudTz = numDoc.as<int32_t>();
+    if (cloudTz >= -50400 && cloudTz <= 50400 && cloudTz != state.tzOffsetSec) {
+      state.tzOffsetSec = cloudTz;
+      changed = true;
     }
-    if (!doc["status"]["slotFilledMask"].isNull()) {
-      uint16_t cloudMask = (doc["status"]["slotFilledMask"] | state.slotFilledMask) & 0x0FFFU;
-      if (state.slotFilledMask != cloudMask) {
-        state.slotFilledMask = cloudMask;
-        recomputeRemainingCounts();
-        changed = true;
+  }
+  if (httpsGetJson("/rtcSyncEpoch", numDoc, F("RTC GET")) == HTTP_CODE_OK && !numDoc.isNull() && rtcHealthy) {
+    uint32_t syncEpochUtc = numDoc.as<uint32_t>();
+    if (syncEpochUtc > 1700000000UL && syncEpochUtc != lastAppliedRtcSyncEpoch) {
+      lastAppliedRtcSyncEpoch = syncEpochUtc;
+      uint32_t targetLocalEpoch = static_cast<uint32_t>(static_cast<int64_t>(syncEpochUtc) + state.tzOffsetSec);
+      uint32_t localEpoch = rtcUnixTime;
+      uint32_t diff = (targetLocalEpoch > localEpoch) ? (targetLocalEpoch - localEpoch) : (localEpoch - targetLocalEpoch);
+      if (diff > 60UL) {
+        setRtcDateTime(DateTime(targetLocalEpoch));
+        Serial.println(F("[RTC] Auto-synced local clock from MediKit App."));
       }
     }
   }
 
-  uint32_t cloudRev = doc["alarmsRevision"] | 0UL;
-  bool hasAlarmsObj = doc["alarms"].is<JsonObject>();
-  if (hasAlarmsObj || cloudRev > 0UL) {
-    memset(parsedAlarmsScratch, 0, sizeof(parsedAlarmsScratch));
-    AlarmEntry* parsed = parsedAlarmsScratch;
-    uint8_t cnt = 0;
+  // 2. Sync custom 8-slot map ONLY when slotsRevision changes
+  uint32_t cloudSlotsRev = 0UL;
+  if (httpsGetJson("/slotsRevision", numDoc, F("SlotsRev")) == HTTP_CODE_OK && !numDoc.isNull()) {
+    cloudSlotsRev = numDoc.as<uint32_t>();
+  }
+  if (cloudSlotsRev > 0UL && cloudSlotsRev != state.syncedSlotsRevision &&
+      eventCount == 0 && jobCount == 0 && !isDispenserBusy()) {
+    JsonDocument slotsDoc;
+    if (httpsGetJson("/slots", slotsDoc, F("Slots GET")) == HTTP_CODE_OK && slotsDoc.is<JsonObject>()) {
+      for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+        char key[10];
+        snprintf(key, sizeof(key), "slot%u", static_cast<unsigned>(i + 1U));
+        JsonObject so = slotsDoc[key];
+        if (so.isNull()) continue;
 
-    if (hasAlarmsObj) {
-      for (JsonPair kv : doc["alarms"].as<JsonObject>()) {
-        JsonObject ao = kv.value().as<JsonObject>();
-        if (ao.isNull()) continue;
-        uint8_t medId = ao["medicineId"] | 0;
-        if (medId < 1 || medId > NUM_MEDICINES) continue;
-        uint8_t qty = ao["quantity"] | 1;
-        if (qty < 1) qty = 1;
-        if (qty > SLOTS_PER_MEDICINE) qty = SLOTS_PER_MEDICINE;
-        uint8_t en = (ao["enabled"] | true) ? 1 : 0;
+        const char* nm = so["name"] | state.slots[i].name;
+        const char* ds = so["dosage"] | state.slots[i].dosage;
+        uint16_t gq = so["givenQty"] | state.slots[i].givenQty;
 
-        for (JsonVariant tv : ao["times"].as<JsonArray>()) {
-          if (cnt >= MAX_ALARMS) break;
-          const char* ts = tv.as<const char*>();
-          unsigned int hh = 0, mm = 0;
-          if (!ts || sscanf(ts, "%u:%u", &hh, &mm) != 2 || hh >= 24U || mm >= 60U) continue;
-          AlarmEntry& dst = parsed[cnt++];
-          snprintf(dst.alarmKey, sizeof(dst.alarmKey), "%.16s_%02u%02u", kv.key().c_str(), hh, mm);
-          dst.medicineId = medId;
-          dst.hour = static_cast<uint8_t>(hh);
-          dst.minute = static_cast<uint8_t>(mm);
-          dst.quantity = qty;
-          dst.enabled = en;
-          dst.skipCount = 0;
-          for (JsonVariant sv : ao["skipDates"].as<JsonArray>()) {
-            if (dst.skipCount >= MAX_SKIP_DATES) break;
-            const char* ds = sv.as<const char*>();
-            if (ds && strlen(ds) == 10U) {
-              snprintf(dst.skipDates[dst.skipCount++], 11U, "%s", ds);
+        if (strncmp(state.slots[i].name, nm, sizeof(SlotData::name)) != 0) {
+          snprintf(state.slots[i].name, sizeof(SlotData::name), "%s", nm);
+          changed = true;
+        }
+        if (strncmp(state.slots[i].dosage, ds, sizeof(SlotData::dosage)) != 0) {
+          snprintf(state.slots[i].dosage, sizeof(SlotData::dosage), "%s", ds);
+          changed = true;
+        }
+        if (gq > state.slots[i].givenQty) {
+          state.slots[i].givenQty = gq;
+          changed = true;
+        }
+        if (!so["filled"].isNull()) {
+          uint8_t cf = so["filled"].as<bool>() ? 1U : 0U;
+          if (state.slots[i].filled != cf) {
+            state.slots[i].filled = cf;
+            changed = true;
+          }
+        }
+      }
+      state.syncedSlotsRevision = cloudSlotsRev;
+      changed = true;
+    }
+  }
+
+  // 3. Sync alarms ONLY when alarmsRevision changes
+  uint32_t cloudRev = 0UL;
+  if (httpsGetJson("/alarmsRevision", numDoc, F("AlmRev")) == HTTP_CODE_OK && !numDoc.isNull()) {
+    cloudRev = numDoc.as<uint32_t>();
+  }
+  if (cloudRev > 0UL && cloudRev != state.syncedRevision) {
+    JsonDocument alarmsDoc;
+    if (httpsGetJson("/alarms", alarmsDoc, F("Alarms GET")) == HTTP_CODE_OK) {
+      memset(parsedAlarmsScratch, 0, sizeof(parsedAlarmsScratch));
+      AlarmEntry* parsed = parsedAlarmsScratch;
+      uint8_t cnt = 0;
+
+      if (alarmsDoc.is<JsonObject>()) {
+        for (JsonPair kv : alarmsDoc.as<JsonObject>()) {
+          JsonObject ao = kv.value().as<JsonObject>();
+          if (ao.isNull()) continue;
+          uint8_t slotNum = ao["slotNumber"] | (ao["medicineId"] | 0);
+          if (slotNum < 1 || slotNum > NUM_SLOTS) continue;
+          uint8_t qty = ao["quantity"] | 1;
+          if (qty < 1) qty = 1;
+          if (qty > NUM_SLOTS) qty = NUM_SLOTS;
+          uint8_t en = (ao["enabled"] | true) ? 1 : 0;
+
+          for (JsonVariant tv : ao["times"].as<JsonArray>()) {
+            if (cnt >= MAX_ALARMS) break;
+            const char* ts = tv.as<const char*>();
+            unsigned int hh = 0, mm = 0;
+            if (!ts || sscanf(ts, "%u:%u", &hh, &mm) != 2 || hh >= 24U || mm >= 60U) continue;
+            AlarmEntry& dst = parsed[cnt++];
+            snprintf(dst.alarmKey, sizeof(dst.alarmKey), "%.16s_%02u%02u", kv.key().c_str(), hh, mm);
+            dst.slotNumber = slotNum;
+            dst.hour = static_cast<uint8_t>(hh);
+            dst.minute = static_cast<uint8_t>(mm);
+            dst.quantity = qty;
+            dst.enabled = en;
+            dst.skipCount = 0;
+            for (JsonVariant sv : ao["skipDates"].as<JsonArray>()) {
+              if (dst.skipCount >= MAX_SKIP_DATES) break;
+              const char* ds = sv.as<const char*>();
+              if (ds && strlen(ds) == 10U) {
+                snprintf(dst.skipDates[dst.skipCount++], 11U, "%s", ds);
+              }
             }
           }
         }
       }
-    }
 
-    uint16_t newTrig = 0;
-    for (uint8_t i = 0; i < cnt; ++i) {
-      for (uint8_t o = 0; o < state.alarmCount; ++o) {
-        if (strcmp(state.alarms[o].alarmKey, parsed[i].alarmKey) == 0 && isAlarmTriggeredToday(o)) {
-          newTrig |= static_cast<uint16_t>(1U << i);
-          break;
+      uint16_t newTrig = 0;
+      for (uint8_t i = 0; i < cnt; ++i) {
+        for (uint8_t o = 0; o < state.alarmCount; ++o) {
+          if (strcmp(state.alarms[o].alarmKey, parsed[i].alarmKey) == 0 && isAlarmTriggeredToday(o)) {
+            newTrig |= static_cast<uint16_t>(1U << i);
+            break;
+          }
         }
       }
-    }
 
-    bool differ = (state.alarmCount != cnt || state.triggeredMask != newTrig);
-    for (uint8_t i = 0; !differ && i < cnt; ++i) {
-      if (memcmp(&state.alarms[i], &parsed[i], sizeof(AlarmEntry)) != 0) differ = true;
-    }
-    if (differ) {
-      state.alarmCount = cnt;
-      state.triggeredMask = newTrig;
-      for (uint8_t i = 0; i < cnt; ++i) state.alarms[i] = parsed[i];
-      changed = true;
-    }
-    if (cloudRev > 0UL && state.syncedRevision != cloudRev) {
+      bool differ = (state.alarmCount != cnt || state.triggeredMask != newTrig);
+      for (uint8_t i = 0; !differ && i < cnt; ++i) {
+        if (memcmp(&state.alarms[i], &parsed[i], sizeof(AlarmEntry)) != 0) differ = true;
+      }
+      if (differ) {
+        state.alarmCount = cnt;
+        state.triggeredMask = newTrig;
+        for (uint8_t i = 0; i < cnt; ++i) state.alarms[i] = parsed[i];
+        changed = true;
+      }
       state.syncedRevision = cloudRev;
       changed = true;
     }
@@ -1120,25 +1301,65 @@ void pullCloudConfig() {
 
   if (changed) {
     saveState();
-    Serial.print(F("[SYNC] Saved EEPROM alarms="));
+    Serial.print(F("[SYNC] EEPROM updated: loaded="));
+    Serial.print(countFilledSlots());
+    Serial.print(F("/8, alarms="));
     Serial.print(state.alarmCount);
-    Serial.print(F(", rev="));
+    Serial.print(F(", slotsRev="));
+    Serial.print(state.syncedSlotsRevision);
+    Serial.print(F(", almRev="));
     Serial.println(state.syncedRevision);
   }
+}
 
-  // Remote manualCommand ("Drop 1 Pill" button in MediKit App)
-  JsonObject cmd = doc["manualCommand"].as<JsonObject>();
-  if (!cmd.isNull()) {
-    const char* st = cmd["status"] | "";
-    const char* reqId = cmd["requestId"] | "";
-    uint8_t medId = cmd["medicineId"] | 0;
-    uint8_t qty = cmd["quantity"] | 1;
-    if (strcmp(st, "pending") == 0 && strlen(reqId) > 0 &&
-        strcmp(reqId, lastManualCmdId) != 0 && medId >= 1 && medId <= NUM_MEDICINES) {
-      snprintf(lastManualCmdId, sizeof(lastManualCmdId), "%s", reqId);
-      bool ok = enqueueMedicineDispense(static_cast<uint8_t>(medId - 1U), qty, "manual_app");
-      markManualCommandStatus(ok ? "completed" : "failed");
-    }
+void tryAutoPairFromCloud() {
+  if (!hasEnoughHeapForTls()) return;
+  int n = 0;
+  if (strlen(FIREBASE_DB_AUTH) > 0) {
+    n = snprintf(urlBuf, sizeof(urlBuf), "%s/pairing/%s.json?auth=%s",
+                 FIREBASE_RTDB_URL, DEVICE_ID, FIREBASE_DB_AUTH);
+  } else {
+    n = snprintf(urlBuf, sizeof(urlBuf), "%s/pairing/%s.json",
+                 FIREBASE_RTDB_URL, DEVICE_ID);
+  }
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(urlBuf)) return;
+
+  BearSSL::WiFiClientSecure client;
+  client.setInsecure();
+  client.setBufferSizes(2048, 512);
+  client.setTimeout(HTTPS_TIMEOUT_MS);
+
+  HTTPClient https;
+  https.setTimeout(HTTPS_TIMEOUT_MS);
+  https.setReuse(false);
+  if (!https.begin(client, urlBuf)) return;
+
+  int code = https.GET();
+  if (code != HTTP_CODE_OK) {
+    https.end();
+    client.stop();
+    yield();
+    if (code == 401 || code == 403) logCloudError(F("Auto-Pair"), code);
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, https.getStream());
+  https.end();
+  client.stop();
+  yield();
+  if (err || doc.isNull()) return;
+
+  const char* k = doc["apiKey"] | "";
+  if (strncmp(k, "SMD-", 4) == 0 && strlen(k) >= 6U && strlen(k) < sizeof(state.apiKey)) {
+    snprintf(state.apiKey, sizeof(state.apiKey), "%s", k);
+    saveState();
+    apiKeyRevoked = false;
+    lastKeyVerifyMs = 0;
+    cloudState = CLOUD_SYNCING;
+    forceCloudSync = true;
+    Serial.print(F("[PAIR] Auto-paired API key from MediKit App: "));
+    Serial.println(state.apiKey);
   }
 }
 
@@ -1151,16 +1372,32 @@ void updateCloudTelemetry() {
     forceCloudSync = true;
     Serial.print(F("[WIFI] Connected! IP: "));
     Serial.println(WiFi.localIP());
+    if (!isFirebaseReady()) {
+      cloudState = CLOUD_NO_KEY;
+    } else {
+      cloudState = CLOUD_SYNCING;
+    }
   } else if (!connected && wifiWasConnected) {
     wifiWasConnected = false;
+    cloudState = CLOUD_WAIT_WIFI;
     Serial.println(F("[WIFI] Offline — DS3231 RTC & EEPROM alarms remain active."));
   }
 
-  if (!connected || !isFirebaseReady() || isDispenserBusy()) return;
+  if (!connected) return;
+  if (!isFirebaseReady()) {
+    cloudState = CLOUD_NO_KEY;
+    unsigned long nowMs = millis();
+    if (lastAutoPairMs == 0 || (nowMs - lastAutoPairMs >= AUTO_PAIR_INTERVAL_MS)) {
+      lastAutoPairMs = nowMs;
+      tryAutoPairFromCloud();
+    }
+    return;
+  }
+  if (isDispenserBusy()) return;
 
   unsigned long nowMs = millis();
 
-  // 1. Flush drop history events immediately so App updates in real time
+  // 1. Flush pending drop history events first so App updates instantly
   if (!apiKeyRevoked && eventCount > 0) {
     if (nowMs - lastHistoryPushMs >= HISTORY_RETRY_INTERVAL_MS) {
       lastHistoryPushMs = nowMs;
@@ -1172,13 +1409,28 @@ void updateCloudTelemetry() {
     return;
   }
 
-  // 2. Periodic 5s sync + live telemetry heartbeat
+  // 2. Fast config/command polling + steady 10s heartbeat (prevents TLS flapping)
   if (forceCloudSync || (nowMs - lastCloudSyncMs >= FIREBASE_SYNC_INTERVAL_MS)) {
+    bool doKeyCheck = forceCloudSync || (lastKeyVerifyMs == 0) ||
+                      (nowMs - lastKeyVerifyMs >= APIKEY_VERIFY_INTERVAL_MS);
+    bool doHeartbeat = forceCloudSync || (lastCloudHeartbeatMs == 0) ||
+                       (nowMs - lastCloudHeartbeatMs >= CLOUD_HEARTBEAT_INTERVAL_MS);
     forceCloudSync = false;
     lastCloudSyncMs = nowMs;
-    if (!verifyApiKeyActive()) return;
-    pullCloudConfig();
-    sendTelemetryHeartbeat();
+
+    if (doKeyCheck) {
+      lastKeyVerifyMs = nowMs;
+      if (!verifyApiKeyActive()) return;
+    }
+    if (apiKeyRevoked) return;
+
+    if (doHeartbeat) {
+      pullCloudConfig();
+      lastCloudHeartbeatMs = millis();
+      sendTelemetryHeartbeat();
+    } else {
+      pullManualCommand();
+    }
   }
 }
 
@@ -1186,27 +1438,45 @@ void updateCloudTelemetry() {
 // 10. SERIAL MONITOR CLI & HEARTBEAT (115200 baud)
 // =============================================================================
 void printHelp() {
-  Serial.println(F("\n--- MediKit Dual-Servo (360° + 180°) Serial CLI ---"));
+  Serial.println(F("\n--- MediKit 8-Slot Dual-Servo Serial CLI ---"));
   Serial.println(F("  HELP                        Show commands"));
-  Serial.println(F("  STATUS                      Show RTC, Wi-Fi, servos, slots & heap"));
+  Serial.println(F("  STATUS                      Show RTC, Wi-Fi, Cloud, 8 slots & heap"));
   Serial.println(F("  QUIET                       Toggle 10s Serial alive heartbeat"));
   Serial.println(F("  APIKEY <SMD-...>            Save permanent API key in EEPROM"));
-  Serial.println(F("  DROP <1..3> [1..4]          Dispense Medicine 1..3"));
-  Serial.println(F("  SLOT <1..12>                Move 360° servo to Slot & cycle 180° gate"));
-  Serial.println(F("  GATE OPEN | GATE CLOSE      Manually test 180° lid/slot servo"));
-  Serial.println(F("  LOAD <1..3> <0..4>          Set loaded slot count for Medicine 1..3"));
+  Serial.println(F("  DROP <1..8> [1..8]          Dispense Slot 1..8 (matches name for qty>1)"));
+  Serial.println(F("  SLOT <1..8>                 Move 360° wheel to Slot & cycle 180° gate"));
+  Serial.println(F("  GATE OPEN | GATE CLOSE      Manually test 180° lid/slot gate servo"));
+  Serial.println(F("  TESTPIN <5|6|7>             Pulse servo on D5, D6, or D7 to verify wiring"));
+  Serial.println(F("  LOAD <1..8> <0|1>           Mark Slot 1..8 Empty (0) or Loaded (1)"));
+  Serial.println(F("  NAME <1..8> <Medicine>      Assign custom medicine name to Slot 1..8"));
   Serial.println(F("  JOG <+/-ms>                 Jog 360° servo (+/-ms) to align Slot 1"));
-  Serial.println(F("  TUNE <30..2000>             Save 360° servo ms-per-slot in EEPROM"));
+  Serial.println(F("  TUNE <30..2000>             Save 360° servo ms-per-slot (45°) in EEPROM"));
   Serial.println(F("  HOME                        Set current wheel position as Slot 1"));
-  Serial.println(F("  SYNC                        Push real-time telemetry to App now"));
+  Serial.println(F("  DIR                         Flip CW/CCW direction of 360° wheel"));
+  Serial.println(F("  SYNC                        Force immediate Firebase App sync now"));
   Serial.println(F("  RESET                       Clear today's alarm trigger flags"));
-  Serial.println(F("  FACTORY                     Restore default 12-slot EEPROM settings"));
-  Serial.println(F("  SET YYYY-MM-DD HH:MM:SS     Set DS3231 RTC date & time"));
-  Serial.println(F("---------------------------------------------------\n"));
+  Serial.println(F("  FACTORY                     Restore default 8-slot EEPROM settings"));
+  Serial.println(F("  SET YYYY-MM-DD HH:MM:SS     Set DS3231 RTC local date & time"));
+  Serial.println(F("--------------------------------------------\n"));
+}
+
+void printCloudLabel() {
+  switch (cloudState) {
+    case CLOUD_NO_KEY:    Serial.print(F("NO_KEY")); break;
+    case CLOUD_WAIT_WIFI: Serial.print(F("WAIT_WIFI")); break;
+    case CLOUD_SYNCING:   Serial.print(F("SYNCING")); break;
+    case CLOUD_OK:        Serial.print(F("OK")); break;
+    case CLOUD_REVOKED:   Serial.print(F("REVOKED")); break;
+    default:
+      Serial.print(F("ERR("));
+      Serial.print(lastHttpCode);
+      Serial.print(')');
+      break;
+  }
 }
 
 void printStatus() {
-  Serial.println(F("\n=== MediKit Smart Dispenser Status ==="));
+  Serial.println(F("\n=== MediKit 8-Slot Smart Dispenser Status ==="));
   Serial.println(F("Hardware  : NodeMCU ESP8266 + 360° Wheel (D5) + 180° Gate (D7) + DS3231"));
   Serial.print(F("Free Heap : "));
   Serial.print(ESP.getFreeHeap());
@@ -1229,30 +1499,34 @@ void printStatus() {
   else if (WiFi.status() == WL_CONNECTED) Serial.println(WiFi.localIP());
   else Serial.println(F("Connecting... (offline RTC active)"));
 
-  Serial.print(F("API Key   : "));
+  Serial.print(F("Cloud     : "));
+  printCloudLabel();
+  Serial.print(F("  |  API Key: "));
   Serial.println(activeApiKey());
+
   Serial.print(F("Slot/Tune : Slot "));
   Serial.print(currentSlotNumber());
-  Serial.print(F("/12  ("));
+  Serial.print(F("/8  ("));
   Serial.print(state.servoMsPerSlot);
   Serial.println(F(" ms/slot)"));
   Serial.print(F("Mask/Alms : 0x"));
-  Serial.print(state.slotFilledMask & 0x0FFFU, HEX);
-  Serial.print(F("  |  Alarms="));
+  Serial.print(state.slotFilledMask, HEX);
+  Serial.print(F("  |  Loaded="));
+  Serial.print(countFilledSlots());
+  Serial.print(F("/8  |  Alarms="));
   Serial.println(state.alarmCount);
 
-  for (uint8_t i = 0; i < NUM_MEDICINES; ++i) {
-    char ln[80];
-    snprintf(ln, sizeof(ln), "  [M%u S%02u-%02u] %-16s Left=%u/4  Given=%u",
+  for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+    char ln[88];
+    snprintf(ln, sizeof(ln), "  [S%u] %-18s %-8s  %s  Given=%u",
              static_cast<unsigned>(i + 1U),
-             static_cast<unsigned>(i * 4U + 1U),
-             static_cast<unsigned>(i * 4U + 4U),
-             state.medicines[i].name,
-             static_cast<unsigned>(state.medicines[i].remainingQty),
-             static_cast<unsigned>(state.medicines[i].givenQty));
+             slotDisplayName(i),
+             state.slots[i].dosage,
+             state.slots[i].filled ? "LOADED" : "EMPTY ",
+             static_cast<unsigned>(state.slots[i].givenQty));
     Serial.println(ln);
   }
-  Serial.println(F("======================================\n"));
+  Serial.println(F("=============================================\n"));
 }
 
 void updateSerialHeartbeat() {
@@ -1275,11 +1549,13 @@ void updateSerialHeartbeat() {
   if (!wifiConfigured) Serial.print(F("OFF"));
   else if (WiFi.status() == WL_CONNECTED) Serial.print(WiFi.localIP());
   else Serial.print(F("WAIT"));
+  Serial.print(F(" | Cloud="));
+  printCloudLabel();
   Serial.print(F(" | Slot="));
   Serial.print(currentSlotNumber());
-  Serial.print(F("/12 | Heap="));
+  Serial.print(F("/8 | Heap="));
   Serial.print(ESP.getFreeHeap() / 1024UL);
-  Serial.println(F("KB (type HELP or QUIET)"));
+  Serial.println(F("KB"));
 }
 
 void processSerialCommand(char* cmd) {
@@ -1301,18 +1577,23 @@ void processSerialCommand(char* cmd) {
   } else if (strcasecmp(cmd, "HOME") == 0) {
     currentSlotIdx = 0;
     forceCloudSync = true;
-    Serial.println(F("[ROTOR-360] Calibrated current position as Slot 1."));
+    Serial.println(F("[ROTOR-360] Calibrated current position as Slot 1 (0°)."));
+  } else if (strcasecmp(cmd, "DIR") == 0) {
+    rotorInvertDir = !rotorInvertDir;
+    Serial.print(F("[ROTOR-360] Wheel direction inverted = "));
+    Serial.println(rotorInvertDir ? F("ON (reversed CW/CCW)") : F("OFF (normal CW/CCW)"));
   } else if (strcasecmp(cmd, "SYNC") == 0) {
     forceCloudSync = true;
+    lastKeyVerifyMs = 0;
     apiKeyRevoked = false;
-    Serial.println(F("[CMD] Real-time sync queued."));
+    Serial.println(F("[CMD] Real-time Firebase sync queued."));
   } else if (strcasecmp(cmd, "RESET") == 0) {
     state.triggeredMask = 0;
     saveState();
     Serial.println(F("[EEPROM] Cleared today's trigger flags."));
   } else if (strcasecmp(cmd, "FACTORY") == 0) {
     initDefaultState();
-    Serial.println(F("[EEPROM] Restored default 12-slot settings."));
+    Serial.println(F("[EEPROM] Restored default 8-slot settings."));
     printStatus();
   } else if (strcasecmp(cmd, "GATE OPEN") == 0) {
     moveGateManual(true);
@@ -1325,44 +1606,78 @@ void processSerialCommand(char* cmd) {
       snprintf(state.apiKey, sizeof(state.apiKey), "%s", k);
       saveState();
       apiKeyRevoked = false;
+      lastKeyVerifyMs = 0;
+      cloudState = (WiFi.status() == WL_CONNECTED) ? CLOUD_SYNCING : CLOUD_WAIT_WIFI;
       forceCloudSync = true;
       Serial.print(F("[EEPROM] API key saved: "));
       Serial.println(state.apiKey);
+      Serial.println(F("[CLOUD] Connecting to MediKit App now..."));
     } else {
       Serial.println(F("[CMD] Usage: APIKEY SMD-XXXXXXXXXXXXXXXXXXXX"));
     }
   } else if (strncasecmp(cmd, "DROP", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
-    int med = 0, qty = 1;
-    if (sscanf(cmd + 5, "%d %d", &med, &qty) >= 1 &&
-        med >= 1 && med <= NUM_MEDICINES && qty >= 1 && qty <= SLOTS_PER_MEDICINE) {
-      enqueueMedicineDispense(static_cast<uint8_t>(med - 1), static_cast<uint8_t>(qty), "manual_app");
+    int slot = 0, qty = 1;
+    if (sscanf(cmd + 5, "%d %d", &slot, &qty) >= 1 &&
+        slot >= 1 && slot <= NUM_SLOTS && qty >= 1 && qty <= NUM_SLOTS) {
+      enqueueSlotDispense(static_cast<uint8_t>(slot), static_cast<uint8_t>(qty), "manual_app", true);
     } else {
-      Serial.println(F("[CMD] Usage: DROP <1..3> [1..4]"));
+      Serial.println(F("[CMD] Usage: DROP <1..8> [1..8]"));
     }
   } else if (strncasecmp(cmd, "SLOT", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
     int s = atoi(cmd + 5);
     if (s >= 1 && s <= NUM_SLOTS) {
-      SlotJob j{static_cast<uint8_t>(s - 1), static_cast<uint8_t>((s - 1) / SLOTS_PER_MEDICINE), "manual_app"};
+      SlotJob j{static_cast<uint8_t>(s - 1), "manual_app"};
       pushSlotJob(j);
     } else {
-      Serial.println(F("[CMD] Usage: SLOT <1..12>"));
+      Serial.println(F("[CMD] Usage: SLOT <1..8>"));
     }
   } else if (strncasecmp(cmd, "LOAD", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
-    int med = 0, qty = -1;
-    if (sscanf(cmd + 5, "%d %d", &med, &qty) == 2 &&
-        med >= 1 && med <= NUM_MEDICINES && qty >= 0 && qty <= SLOTS_PER_MEDICINE) {
-      uint8_t start = static_cast<uint8_t>((med - 1) * SLOTS_PER_MEDICINE);
-      for (uint8_t i = 0; i < SLOTS_PER_MEDICINE; ++i) {
-        uint16_t b = static_cast<uint16_t>(1U << (start + i));
-        if (i < qty) state.slotFilledMask |= b;
-        else state.slotFilledMask &= static_cast<uint16_t>(~b);
-      }
-      recomputeRemainingCounts();
+    int slot = 0, val = -1;
+    if (sscanf(cmd + 5, "%d %d", &slot, &val) == 2 &&
+        slot >= 1 && slot <= NUM_SLOTS && (val == 0 || val == 1)) {
+      state.slots[slot - 1].filled = static_cast<uint8_t>(val);
       saveState();
       forceCloudSync = true;
       printStatus();
     } else {
-      Serial.println(F("[CMD] Usage: LOAD <1..3> <0..4>"));
+      Serial.println(F("[CMD] Usage: LOAD <1..8> <0|1>"));
+    }
+  } else if (strncasecmp(cmd, "NAME", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
+    char* p = cmd + 5;
+    while (*p == ' ' || *p == '\t') ++p;
+    int slot = atoi(p);
+    while (*p >= '0' && *p <= '9') ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (slot >= 1 && slot <= NUM_SLOTS) {
+      snprintf(state.slots[slot - 1].name, sizeof(SlotData::name), "%s", p);
+      saveState();
+      forceCloudSync = true;
+      Serial.print(F("[EEPROM] Slot "));
+      Serial.print(slot);
+      Serial.print(F(" renamed to: "));
+      Serial.println(slotDisplayName(static_cast<uint8_t>(slot - 1)));
+    } else {
+      Serial.println(F("[CMD] Usage: NAME <1..8> <MedicineName>"));
+    }
+  } else if (strncasecmp(cmd, "TESTPIN", 7) == 0 && (cmd[7] == ' ' || cmd[7] == '\t')) {
+    int d = atoi(cmd + 8);
+    uint8_t gpio = (d == 5) ? 14 : (d == 6) ? 12 : (d == 7) ? 13 : 255;
+    if (gpio == 255 || isDispenserBusy()) {
+      Serial.println(F("[CMD] Usage: TESTPIN <5|6|7> (when idle)"));
+    } else {
+      Servo testS;
+      testS.attach(gpio, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      testS.writeMicroseconds(SERVO_360_CW_US);
+      delay(600);
+      testS.writeMicroseconds(SERVO_360_STOP_US);
+      delay(120);
+      testS.detach();
+      digitalWrite(gpio, LOW);
+      Serial.print(F("[TESTPIN] Pulsed NodeMCU D"));
+      Serial.print(d);
+      Serial.print(F(" (GPIO "));
+      Serial.print(gpio);
+      Serial.println(F(") for 600 ms."));
     }
   } else if (strncasecmp(cmd, "JOG", 3) == 0 && (cmd[3] == ' ' || cmd[3] == '\t')) {
     jogRotorMs(static_cast<int32_t>(atol(cmd + 4)));
@@ -1409,11 +1724,9 @@ void pollSerial() {
 // =============================================================================
 // 11. ESP8266 RF PRE-INIT, SETUP & LOOP
 // =============================================================================
-// Runs inside SDK before chip_v6_rf_init() / tx_cap_init() to prevent 3.3V
-// RF calibration brownout crashes on USB or Li-ion power.
 RF_PRE_INIT() {
-  system_phy_set_powerup_option(0); // Minimal boot RF init (skips 400 mA TX cal surge)
-  system_phy_set_max_tpw(48);       // Cap max RF TX power to 12 dBm (USB & Li-ion safe)
+  system_phy_set_powerup_option(0);
+  system_phy_set_max_tpw(48);
 }
 
 void setup() {
@@ -1424,9 +1737,8 @@ void setup() {
   Serial.println(F("[BOOT] MediKit ESP8266 starting..."));
   Serial.flush();
 
-  blinkStartupLed(); // 3 quick flashes on GPIO 2 (ESP-12E blue LED, never touches TX!)
+  blinkStartupLed();
 
-  // Brief settle so Serial Monitor catches full banner after upload/reset
   for (uint8_t i = 0; i < 6; ++i) {
     delay(100);
     yield();
@@ -1434,7 +1746,7 @@ void setup() {
 
   Serial.println();
   Serial.println(F("================================================="));
-  Serial.println(F("MediKit Smart Medicine Dispenser (Optimized v2.0)"));
+  Serial.println(F("MediKit Smart Medicine Dispenser (v3.0 · 8-Slot)"));
   Serial.print(F("Reset Reason : "));
   Serial.println(ESP.getResetReason());
   Serial.print(F("Free Heap    : "));
@@ -1453,12 +1765,12 @@ void setup() {
   initServos();
   yield();
 
-  Serial.println(F("[BOOT] 3/4 Loading EEPROM State..."));
+  Serial.println(F("[BOOT] 3/4 Loading EEPROM 8-Slot State..."));
   Serial.flush();
   loadState();
   yield();
 
-  Serial.println(F("[BOOT] 4/4 Configuring Wi-Fi & Telemetry..."));
+  Serial.println(F("[BOOT] 4/4 Configuring Wi-Fi & Firebase Telemetry..."));
   Serial.flush();
   initWifiAndCloud();
   yield();

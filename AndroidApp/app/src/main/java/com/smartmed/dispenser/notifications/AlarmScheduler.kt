@@ -74,7 +74,7 @@ object AlarmScheduler {
                 scheduleSingleDailyTrigger(
                     context = context,
                     requestCode = reqCode,
-                    medicineName = alarm.medicineName.ifBlank { "Medicine ${alarm.medicineId}" },
+                    medicineName = alarm.medicineName.ifBlank { "Slot ${alarm.slotNumber}" },
                     quantity = alarm.quantity,
                     timeLabel = timeStr,
                     hour = hour,
@@ -195,7 +195,7 @@ object AlarmScheduler {
             alarms.forEach { a ->
                 val obj = JSONObject().apply {
                     put("id", a.id)
-                    put("medicineId", a.medicineId)
+                    put("slotNumber", a.slotNumber)
                     put("medicineName", a.medicineName)
                     put("quantity", a.quantity)
                     put("enabled", a.enabled)
@@ -230,7 +230,7 @@ object AlarmScheduler {
                 result.add(
                     MedicineAlarm(
                         id = obj.optString("id"),
-                        medicineId = obj.optInt("medicineId", 1),
+                        slotNumber = obj.optInt("slotNumber", obj.optInt("medicineId", 1)).coerceIn(1, 8),
                         medicineName = obj.optString("medicineName", "Medicine"),
                         times = times,
                         quantity = obj.optInt("quantity", 1),

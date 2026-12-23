@@ -6,9 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.smartmed.dispenser.data.FirebaseRepository
 import com.smartmed.dispenser.model.DeviceStatus
 import com.smartmed.dispenser.model.DispenserAnalytics
+import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.DispensingEvent
 import com.smartmed.dispenser.model.MedicineAlarm
-import com.smartmed.dispenser.model.MedicineSlotGroup
 import com.smartmed.dispenser.notifications.AlarmScheduler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,12 +33,10 @@ data class DispenserUiState(
     val apiKeyCreatedAt: Long = 0L,
     val deviceId: String = FirebaseRepository.DEFAULT_DEVICE_ID,
     val deviceStatus: DeviceStatus = DeviceStatus(),
+    val isHardwareOnline: Boolean = false,
     val alarmsRevision: Long = 0L,
-    val medicines: List<MedicineSlotGroup> = listOf(
-        FirebaseRepository.defaultMedicine(1),
-        FirebaseRepository.defaultMedicine(2),
-        FirebaseRepository.defaultMedicine(3)
-    ),
+    val slotsRevision: Long = 0L,
+    val slots: List<DispenserSlot> = FirebaseRepository.defaultSlots(),
     val alarms: List<MedicineAlarm> = emptyList(),
     val history: List<DispensingEvent> = emptyList(),
     val analytics: DispenserAnalytics = DispenserAnalytics(),
@@ -46,11 +44,13 @@ data class DispenserUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null
 ) {
-    /**
-     * True when the ESP8266 has confirmed receipt of the latest alarm revision in EEPROM.
-     */
+    /** True when ESP8266 has confirmed receipt of the latest alarm revision in EEPROM. */
     val isEspAlarmSynced: Boolean
         get() = alarmsRevision > 0L && deviceStatus.syncedRevision >= alarmsRevision
+
+    /** True when ESP8266 has confirmed receipt of the latest 8-slot medicine map in EEPROM. */
+    val isEspSlotsSynced: Boolean
+        get() = slotsRevision > 0L && deviceStatus.syncedSlotsRevision >= slotsRevision
 }
 
 class DispenserViewModel(
@@ -66,6 +66,7 @@ class DispenserViewModel(
     private var manualFallbackSignedIn: Boolean = false
     private var wasHardwareOnline: Boolean = false
     private var offlineNotifiedForSession: Boolean = false
+    private var pushedTimeOnConnect: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -130,6 +131,7 @@ class DispenserViewModel(
         stopObservers()
         wasHardwareOnline = false
         offlineNotifiedForSession = false
+        pushedTimeOnConnect = false
 
         deviceObserversJob = viewModelScope.launch {
             launch { repository.syncFcmToken(apiKey, deviceId) }
@@ -140,11 +142,21 @@ class DispenserViewModel(
                     if (onlineNow) {
                         wasHardwareOnline = true
                         offlineNotifiedForSession = false
+                        if (!pushedTimeOnConnect) {
+                            pushedTimeOnConnect = true
+                            launch { repository.pushPhoneTimeForRtcSync(apiKey, deviceId) }
+                        }
                     } else if (wasHardwareOnline && !offlineNotifiedForSession) {
                         offlineNotifiedForSession = true
+                        pushedTimeOnConnect = false
                         AlarmScheduler.notifyDispenserOffline(getApplication(), deviceId)
                     }
-                    _uiState.update { it.copy(deviceStatus = status) }
+                    _uiState.update {
+                        it.copy(
+                            deviceStatus = status,
+                            isHardwareOnline = onlineNow
+                        )
+                    }
                 }
             }
 
@@ -155,11 +167,17 @@ class DispenserViewModel(
             }
 
             launch {
-                repository.observeMedicines(apiKey, deviceId).collect { meds ->
+                repository.observeSlotsRevision(apiKey, deviceId).collect { rev ->
+                    _uiState.update { it.copy(slotsRevision = rev) }
+                }
+            }
+
+            launch {
+                repository.observeSlots(apiKey, deviceId).collect { slotList ->
                     _uiState.update { cur ->
                         cur.copy(
-                            medicines = meds,
-                            analytics = computeAnalytics(meds, cur.history)
+                            slots = slotList,
+                            analytics = computeAnalytics(slotList, cur.history)
                         )
                     }
                 }
@@ -177,40 +195,46 @@ class DispenserViewModel(
                     _uiState.update { cur ->
                         cur.copy(
                             history = events,
-                            analytics = computeAnalytics(cur.medicines, events)
+                            analytics = computeAnalytics(cur.slots, events)
                         )
                     }
                 }
             }
         }
 
-        // Periodic heartbeat watchdog so a silent Wi-Fi drop on ESP8266 alerts the user promptly
+        // Periodic tick so online/offline UI badge refreshes accurately even if Firebase is quiet
         heartbeatWatchdogJob = viewModelScope.launch {
             while (isActive) {
-                delay(30_000L)
+                delay(15_000L)
                 val status = _uiState.value.deviceStatus
-                if (wasHardwareOnline && !status.isOnline && !offlineNotifiedForSession) {
+                val onlineNow = status.isOnline
+                if (!onlineNow && wasHardwareOnline && !offlineNotifiedForSession) {
                     offlineNotifiedForSession = true
+                    pushedTimeOnConnect = false
                     AlarmScheduler.notifyDispenserOffline(getApplication(), deviceId)
                     _uiState.update {
                         it.copy(
+                            isHardwareOnline = false,
                             deviceStatus = status.copy(onlineFlag = false),
                             statusMessage = "Dispenser offline — ESP8266 RTC & phone alarms remain active"
                         )
                     }
+                } else if (onlineNow != _uiState.value.isHardwareOnline) {
+                    _uiState.update { it.copy(isHardwareOnline = onlineNow) }
                 }
             }
         }
     }
 
     private fun computeAnalytics(
-        medicines: List<MedicineSlotGroup>,
+        slots: List<DispenserSlot>,
         history: List<DispensingEvent>
     ): DispenserAnalytics {
-        val totalRemaining = medicines.sumOf { it.remainingQty.coerceIn(0, 4) }
-        val totalGivenFromMeds = medicines.sumOf { it.givenQty.coerceAtLeast(0) }
+        val totalLoaded = slots.count { it.filled }
+        val assignedSlots = slots.count { it.isAssigned }
+        val totalGivenFromSlots = slots.sumOf { it.givenQty.coerceAtLeast(0) }
         val totalGivenFromHistory = history.sumOf { it.dispensedQty.coerceAtLeast(0) }
-        val totalGiven = maxOf(totalGivenFromMeds, totalGivenFromHistory)
+        val totalGiven = maxOf(totalGivenFromSlots, totalGivenFromHistory)
         val completed = history.count {
             it.status.equals("completed", ignoreCase = true) ||
                 it.status.equals("partial", ignoreCase = true)
@@ -218,8 +242,9 @@ class DispenserViewModel(
         val failed = history.count { it.status.equals("failed", ignoreCase = true) }
         return DispenserAnalytics(
             totalGiven = totalGiven,
-            totalRemaining = totalRemaining,
-            totalCapacity = 12,
+            totalLoaded = totalLoaded,
+            totalCapacity = DeviceStatus.TOTAL_SLOTS,
+            assignedSlots = assignedSlots,
             completedEvents = completed,
             failedEvents = failed
         )
@@ -360,7 +385,7 @@ class DispenserViewModel(
         viewModelScope.launch {
             runCatching { repository.pushPhoneTimeForRtcSync(state.apiKey, state.deviceId) }
                 .onSuccess {
-                    showStatusMessage("Phone timestamp sent to ${state.deviceId} for DS3231 RTC sync")
+                    showStatusMessage("Local time sent to ${state.deviceId} for DS3231 RTC sync")
                 }
                 .onFailure {
                     showError("Could not send RTC timestamp right now")
@@ -369,62 +394,82 @@ class DispenserViewModel(
     }
 
     /**
-     * Saves one of the 3 registered medicines (name, dosage, loaded slot quantity 0..4)
-     * and updates its 4 assigned bits in the 12-slot wheel bitmask.
+     * Customizes one physical compartment (Slot 1..8) with its medicine name,
+     * dosage, and loaded/empty flag, syncing directly to ESP8266 EEPROM.
      */
-    fun saveMedicine(medicineId: Int, name: String, dosage: String, loadedQty: Int) {
-        val safeQty = loadedQty.coerceIn(0, 4)
-        val cleanName = name.trim().ifBlank { "Medicine $medicineId" }
+    fun saveSlot(slotNumber: Int, name: String, dosage: String, filled: Boolean) {
+        if (slotNumber !in 1..DeviceStatus.TOTAL_SLOTS) return
+        val cleanName = name.trim()
         val cleanDosage = dosage.trim()
         val state = _uiState.value
         val devId = state.deviceId
         val apiKey = state.apiKey
 
-        val updatedMask = rebuildSlotMaskForMedicine(
-            currentMask = state.deviceStatus.slotFilledMask,
-            medicineId = medicineId,
-            loadedQty = safeQty
-        )
-
-        var updatedMedicine = FirebaseRepository.defaultMedicine(medicineId)
+        var updatedSlot = FirebaseRepository.defaultSlot(slotNumber)
+        var updatedMask = state.deviceStatus.slotFilledMask
         _uiState.update { cur ->
-            val newMeds = cur.medicines.map { m ->
-                if (m.id == medicineId) {
-                    val edited = m.copy(
+            val newSlots = cur.slots.map { slot ->
+                if (slot.slotNumber == slotNumber) {
+                    val edited = slot.copy(
                         name = cleanName,
                         dosage = cleanDosage,
-                        remainingQty = safeQty
+                        filled = filled
                     )
-                    updatedMedicine = edited
+                    updatedSlot = edited
                     edited
-                } else m
+                } else slot
             }
-            val newAlarms = cur.alarms.map { a ->
-                if (a.medicineId == medicineId) a.copy(medicineName = cleanName) else a
+            updatedMask = FirebaseRepository.computeSlotMask(newSlots)
+            val newAlarms = cur.alarms.map { alm ->
+                if (alm.slotNumber == slotNumber) alm.copy(medicineName = updatedSlot.displayName) else alm
             }
+            val label = if (cleanName.isNotBlank()) cleanName else "Empty"
+            val stateLabel = if (filled) "Loaded" else "Empty"
             cur.copy(
-                medicines = newMeds,
+                slots = newSlots,
                 alarms = newAlarms,
                 deviceStatus = cur.deviceStatus.copy(slotFilledMask = updatedMask),
-                analytics = computeAnalytics(newMeds, cur.history),
-                statusMessage = "Saved $cleanName ($safeQty/4 slots loaded)"
+                analytics = computeAnalytics(newSlots, cur.history),
+                statusMessage = "Slot $slotNumber saved: $label ($stateLabel)"
             )
         }
 
         viewModelScope.launch {
-            runCatching { repository.saveMedicine(apiKey, devId, updatedMedicine, updatedMask) }
+            runCatching { repository.saveSlot(apiKey, devId, updatedSlot, updatedMask) }
+                .onSuccess { rev -> _uiState.update { it.copy(slotsRevision = rev) } }
                 .onFailure { showError("Saved locally (offline); will sync when online.") }
         }
     }
 
+    fun setAllSlotsFilled(filled: Boolean) {
+        val state = _uiState.value
+        val newSlots = state.slots.map { it.copy(filled = filled) }
+        val newMask = if (filled) 0xFF else 0x00
+        _uiState.update { cur ->
+            cur.copy(
+                slots = newSlots,
+                deviceStatus = cur.deviceStatus.copy(slotFilledMask = newMask),
+                analytics = computeAnalytics(newSlots, cur.history),
+                statusMessage = if (filled) "All 8 slots marked loaded" else "All 8 slots cleared"
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                repository.setAllSlotsFilled(state.apiKey, state.deviceId, newSlots, filled)
+            }.onSuccess { rev ->
+                _uiState.update { it.copy(slotsRevision = rev) }
+            }.onFailure {
+                showError("Could not update slots on cloud right now.")
+            }
+        }
+    }
+
     /**
-     * Adds an alarm linked strictly to one of the 3 registered medicines,
-     * with multiple trigger times and optional skip dates ("YYYY-MM-DD").
-     * Syncs immediately to Android AlarmManager AND Firebase RTDB so ESP8266 stores
-     * it permanently in EEPROM until explicitly deleted by the user.
+     * Adds an alarm linked to a specific physical slot (1..8) with multiple daily
+     * times and optional skip dates ("YYYY-MM-DD").
      */
     fun saveAlarm(
-        medicineId: Int,
+        slotNumber: Int,
         times: List<String>,
         quantity: Int,
         skipDates: List<String>,
@@ -436,17 +481,16 @@ class DispenserViewModel(
             return
         }
         val state = _uiState.value
-        val med = state.medicines.firstOrNull { it.id == medicineId }
-            ?: FirebaseRepository.defaultMedicine(medicineId)
-        val safeQty = quantity.coerceIn(1, 4)
+        val safeSlot = slotNumber.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+        val slot = state.slots.firstOrNull { it.slotNumber == safeSlot }
+            ?: FirebaseRepository.defaultSlot(safeSlot)
+        val safeQty = quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
         val validSkips = skipDates.map { it.trim() }.filter { isValidDateYmd(it) }.distinct().sorted()
-        val devId = state.deviceId
-        val apiKey = state.apiKey
 
         val newAlarm = MedicineAlarm(
             id = "alm_" + UUID.randomUUID().toString().take(8),
-            medicineId = medicineId,
-            medicineName = med.displayName,
+            slotNumber = safeSlot,
+            medicineName = slot.displayName,
             times = validTimes,
             quantity = safeQty,
             enabled = enabled,
@@ -460,14 +504,14 @@ class DispenserViewModel(
         _uiState.update {
             it.copy(
                 alarms = updatedAlarms,
-                statusMessage = "Alarm synced for ${med.displayName} — ESP8266 will retain it on RTC"
+                statusMessage = "Alarm set for Slot $safeSlot (${slot.displayName}) — syncing to ESP8266 RTC"
             )
         }
 
         viewModelScope.launch {
-            runCatching { repository.saveAlarm(apiKey, devId, newAlarm) }
+            runCatching { repository.saveAlarm(state.apiKey, state.deviceId, newAlarm) }
                 .onSuccess { rev -> _uiState.update { it.copy(alarmsRevision = rev) } }
-                .onFailure { showError("Local phone alarm active; ESP sync queued until online.") }
+                .onFailure { showError("Phone alarm active; ESP8266 sync queued until online.") }
         }
     }
 
@@ -499,84 +543,61 @@ class DispenserViewModel(
     }
 
     /**
-     * Dispenses 1 (or requested quantity) pill of a selected medicine immediately.
-     * Sends manualCommand over API-key scoped RTDB when hardware is online, or logs fallback drop.
+     * Sends an instant drop command targeting Slot 1..8. When online, ESP8266
+     * rotates the 360° wheel to that exact slot and cycles the 180° gate.
      */
-    fun dropMedicineNow(medicineId: Int, quantity: Int = 1) {
+    fun dropSlotNow(slotNumber: Int, quantity: Int = 1) {
         val state = _uiState.value
-        val med = state.medicines.firstOrNull { it.id == medicineId } ?: return
-        if (med.remainingQty <= 0) {
-            showError("${med.displayName} has 0 pills left. Reload slots first.")
-            return
-        }
-
-        val dropQty = quantity.coerceIn(1, med.remainingQty)
+        val slot = state.slots.firstOrNull { it.slotNumber == slotNumber } ?: return
+        val dropQty = quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
         val devId = state.deviceId
         val apiKey = state.apiKey
-        val online = state.deviceStatus.isOnline
-
-        var mask = state.deviceStatus.slotFilledMask
-        var droppedSlot = med.startSlot
-        var cleared = 0
-        for (slot in med.startSlot..med.endSlot) {
-            val bit = 1 shl (slot - 1)
-            if ((mask and bit) != 0 && cleared < dropQty) {
-                if (cleared == 0) droppedSlot = slot
-                mask = mask and bit.inv()
-                cleared++
-            }
-        }
-        if (cleared < dropQty) {
-            val newRem = (med.remainingQty - dropQty).coerceAtLeast(0)
-            mask = rebuildSlotMaskForMedicine(mask, medicineId, newRem)
-        }
+        val online = state.isHardwareOnline
 
         if (!online) {
             val nowMs = System.currentTimeMillis()
             val event = DispensingEvent(
                 id = "evt_$nowMs",
-                medicineId = med.id,
-                medicineName = med.displayName,
-                slotNumber = droppedSlot,
+                slotNumber = slot.slotNumber,
+                medicineName = slot.displayName,
                 scheduledQty = dropQty,
-                dispensedQty = dropQty,
+                dispensedQty = 1,
                 source = "manual_app",
                 status = "completed",
                 timestampMs = nowMs,
                 dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
             )
+            var updatedMask = state.deviceStatus.slotFilledMask
             _uiState.update { cur ->
-                val newMeds = cur.medicines.map {
-                    if (it.id == med.id) {
-                        it.copy(
-                            remainingQty = (it.remainingQty - dropQty).coerceAtLeast(0),
-                            givenQty = it.givenQty + dropQty
-                        )
+                val newSlots = cur.slots.map {
+                    if (it.slotNumber == slot.slotNumber) {
+                        it.copy(filled = false, givenQty = it.givenQty + 1)
                     } else it
                 }
+                updatedMask = FirebaseRepository.computeSlotMask(newSlots)
                 val newHistory = listOf(event) + cur.history
                 cur.copy(
-                    medicines = newMeds,
+                    slots = newSlots,
                     history = newHistory,
-                    deviceStatus = cur.deviceStatus.copy(slotFilledMask = mask),
-                    analytics = computeAnalytics(newMeds, newHistory),
-                    statusMessage = "Recorded manual drop: ${med.displayName} (Slot $droppedSlot) — device offline"
+                    deviceStatus = cur.deviceStatus.copy(slotFilledMask = updatedMask),
+                    analytics = computeAnalytics(newSlots, newHistory),
+                    statusMessage = "Recorded drop: Slot ${slot.slotNumber} (${slot.displayName}) — device offline"
                 )
             }
             viewModelScope.launch {
                 runCatching {
-                    repository.logAppFallbackDrop(apiKey, devId, med, droppedSlot, mask)
+                    repository.logAppFallbackDrop(apiKey, devId, slot, updatedMask)
                 }
             }
         } else {
             _uiState.update {
-                it.copy(statusMessage = "Drop command sent via API key to $devId for ${med.displayName}...")
+                it.copy(statusMessage = "Moving $devId to Slot ${slot.slotNumber} (${slot.displayName})...")
             }
             viewModelScope.launch {
                 runCatching {
-                    repository.sendManualDropCommand(apiKey, devId, med, dropQty)
+                    repository.sendManualDropCommand(apiKey, devId, slot, dropQty)
                 }.onFailure {
-                    showError("Failed to send manual drop command.")
+                    showError("Failed to send drop command to hardware.")
                 }
             }
         }
@@ -592,16 +613,6 @@ class DispenserViewModel(
 
     fun clearMessages() {
         _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
-    }
-
-    private fun rebuildSlotMaskForMedicine(currentMask: Int, medicineId: Int, loadedQty: Int): Int {
-        val startIdx = (medicineId - 1) * 4
-        var mask = currentMask and 0x0FFF
-        for (offset in 0 until 4) {
-            val bit = 1 shl (startIdx + offset)
-            mask = if (offset < loadedQty) (mask or bit) else (mask and bit.inv())
-        }
-        return mask
     }
 
     private fun launchAction(successMsg: String?, block: suspend () -> Unit) {
