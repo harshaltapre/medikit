@@ -28,6 +28,7 @@ data class DeviceStatus(
     val syncedRevision: Long = 0L,
     val syncedSlotsRevision: Long = 0L,
     val wifiRssi: Int = 0,
+    val localIp: String = "",
     val pendingOfflineEvents: Int = 0
 ) {
     val isOnline: Boolean

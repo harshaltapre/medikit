@@ -1,8 +1,11 @@
 package com.smartmed.dispenser.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import org.json.JSONArray
+import org.json.JSONObject
 import com.smartmed.dispenser.data.FirebaseRepository
 import com.smartmed.dispenser.model.DeviceStatus
 import com.smartmed.dispenser.model.DispenserAnalytics
@@ -58,7 +61,13 @@ class DispenserViewModel(
 ) : AndroidViewModel(application) {
 
     private val repository = FirebaseRepository()
-    private val _uiState = MutableStateFlow(DispenserUiState())
+    private val cachePrefs = application.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(
+        DispenserUiState(
+            slots = loadCachedSlots(),
+            analytics = computeAnalytics(loadCachedSlots(), emptyList())
+        )
+    )
     val uiState: StateFlow<DispenserUiState> = _uiState.asStateFlow()
 
     private var deviceObserversJob: Job? = null
@@ -174,6 +183,7 @@ class DispenserViewModel(
 
             launch {
                 repository.observeSlots(apiKey, deviceId).collect { slotList ->
+                    saveCachedSlots(slotList)
                     _uiState.update { cur ->
                         cur.copy(
                             slots = slotList,
@@ -425,6 +435,7 @@ class DispenserViewModel(
             }
             val label = if (cleanName.isNotBlank()) cleanName else "Empty"
             val stateLabel = if (filled) "Loaded" else "Empty"
+            saveCachedSlots(newSlots)
             cur.copy(
                 slots = newSlots,
                 alarms = newAlarms,
@@ -445,6 +456,7 @@ class DispenserViewModel(
         val state = _uiState.value
         val newSlots = state.slots.map { it.copy(filled = filled) }
         val newMask = if (filled) 0xFF else 0x00
+        saveCachedSlots(newSlots)
         _uiState.update { cur ->
             cur.copy(
                 slots = newSlots,
@@ -575,6 +587,7 @@ class DispenserViewModel(
                     } else it
                 }
                 updatedMask = FirebaseRepository.computeSlotMask(newSlots)
+                saveCachedSlots(newSlots)
                 val newHistory = listOf(event) + cur.history
                 cur.copy(
                     slots = newSlots,
@@ -590,12 +603,30 @@ class DispenserViewModel(
                 }
             }
         } else {
+            val currentSlotNum = state.deviceStatus.currentSlot.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+            val rawDiff = slot.slotNumber - currentSlotNum
+            val shortestSteps = when {
+                rawDiff > 4 -> rawDiff - 8
+                rawDiff < -4 -> rawDiff + 8
+                else -> rawDiff
+            }
+            val moveDesc = if (shortestSteps == 0) {
+                "Opening gate at Slot ${slot.slotNumber} (${slot.displayName})..."
+            } else {
+                "Rotating ${kotlin.math.abs(shortestSteps) * 45}° to Slot ${slot.slotNumber} (${slot.displayName})..."
+            }
             _uiState.update {
-                it.copy(statusMessage = "Moving $devId to Slot ${slot.slotNumber} (${slot.displayName})...")
+                it.copy(statusMessage = moveDesc)
             }
             viewModelScope.launch {
                 runCatching {
-                    repository.sendManualDropCommand(apiKey, devId, slot, dropQty)
+                    repository.sendManualDropCommand(apiKey, devId, slot, dropQty, state.deviceStatus.localIp)
+                }.onSuccess { lanFast ->
+                    if (lanFast) {
+                        _uiState.update {
+                            it.copy(statusMessage = "Instant Wi-Fi command delivered -> Slot ${slot.slotNumber}")
+                        }
+                    }
                 }.onFailure {
                     showError("Failed to send drop command to hardware.")
                 }
@@ -633,7 +664,49 @@ class DispenserViewModel(
         }
     }
 
+    private fun saveCachedSlots(slots: List<DispenserSlot>) {
+        runCatching {
+            val arr = JSONArray()
+            slots.forEach { slot ->
+                arr.put(
+                    JSONObject().apply {
+                        put("slotNumber", slot.slotNumber)
+                        put("name", slot.name)
+                        put("dosage", slot.dosage)
+                        put("filled", slot.filled)
+                        put("givenQty", slot.givenQty)
+                    }
+                )
+            }
+            cachePrefs.edit().putString(KEY_CACHED_SLOTS, arr.toString()).apply()
+        }
+    }
+
+    private fun loadCachedSlots(): List<DispenserSlot> {
+        return runCatching {
+            val raw = cachePrefs.getString(KEY_CACHED_SLOTS, null)
+                ?: return FirebaseRepository.defaultSlots()
+            val arr = JSONArray(raw)
+            if (arr.length() != DeviceStatus.TOTAL_SLOTS) {
+                return FirebaseRepository.defaultSlots()
+            }
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                DispenserSlot(
+                    slotNumber = obj.optInt("slotNumber", i + 1).coerceIn(1, DeviceStatus.TOTAL_SLOTS),
+                    name = obj.optString("name", ""),
+                    dosage = obj.optString("dosage", ""),
+                    filled = obj.optBoolean("filled", false),
+                    givenQty = obj.optInt("givenQty", 0).coerceAtLeast(0)
+                )
+            }
+        }.getOrElse { FirebaseRepository.defaultSlots() }
+    }
+
     companion object {
+        private const val CACHE_PREFS_NAME = "medikit_state_cache"
+        private const val KEY_CACHED_SLOTS = "cached_slots_json"
+
         fun isValidHhMm(value: String): Boolean {
             val parts = value.trim().split(":")
             if (parts.size != 2) return false

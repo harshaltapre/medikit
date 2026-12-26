@@ -15,10 +15,14 @@ import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.DispensingEvent
 import com.smartmed.dispenser.model.MedicineAlarm
 import com.smartmed.dispenser.model.UserProfile
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -37,7 +41,12 @@ import java.util.UUID
  */
 class FirebaseRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
-    private val rtdb: FirebaseDatabase = FirebaseDatabase.getInstance("https://medkit-1-default-rtdb.firebaseio.com"),
+    private val rtdb: FirebaseDatabase = FirebaseDatabase.getInstance("https://medkit-1-default-rtdb.firebaseio.com").also {
+        if (!persistenceConfigured) {
+            persistenceConfigured = true
+            runCatching { it.setPersistenceEnabled(true) }
+        }
+    },
     private val messaging: FirebaseMessaging = FirebaseMessaging.getInstance()
 ) {
     val currentUser: FirebaseUser?
@@ -408,6 +417,7 @@ class FirebaseRepository(
                 val syncedRev = snapshot.child("syncedRevision").getValue(Long::class.java) ?: 0L
                 val syncedSlotsRev = snapshot.child("slotsRevision").getValue(Long::class.java) ?: 0L
                 val rssi = (snapshot.child("wifiRssi").getValue(Long::class.java) ?: 0L).toInt()
+                val localIp = snapshot.child("localIp").getValue(String::class.java)?.trim().orEmpty()
                 val pendingEv = (snapshot.child("pendingOfflineEvents").getValue(Long::class.java) ?: 0L)
                     .toInt().coerceAtLeast(0)
                 trySend(
@@ -424,6 +434,7 @@ class FirebaseRepository(
                         syncedRevision = syncedRev,
                         syncedSlotsRevision = syncedSlotsRev,
                         wifiRssi = rssi,
+                        localIp = localIp,
                         pendingOfflineEvents = pendingEv
                     )
                 )
@@ -662,25 +673,49 @@ class FirebaseRepository(
 
     /**
      * Sends an immediate manual drop command for a specific physical slot (1..8).
-     * ESP8266 reads /manualCommand on its next 5s sync and rotates right to that slot.
+     * Fires a direct local-WiFi HTTP call (<100 ms) when localIp is reachable,
+     * and writes /manualCommand to Firebase RTDB (marked completed if LAN handled it).
+     * Returns true when instant local-LAN drop succeeded.
      */
     suspend fun sendManualDropCommand(
         apiKey: String,
         deviceId: String,
         slot: DispenserSlot,
-        quantity: Int = 1
-    ) {
+        quantity: Int = 1,
+        localIp: String = ""
+    ): Boolean {
         val base = dispenserPath(apiKey, deviceId)
         val requestId = "cmd_${System.currentTimeMillis()}"
+        val safeSlot = slot.slotNumber.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+        val safeQty = quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+
+        var lanDelivered = false
+        if (localIp.isNotBlank()) {
+            lanDelivered = withContext(Dispatchers.IO) {
+                runCatching {
+                    val url = URL("http://$localIp/drop?slot=$safeSlot&qty=$safeQty&reqId=$requestId&key=$apiKey")
+                    (url.openConnection() as HttpURLConnection).run {
+                        connectTimeout = 450
+                        readTimeout = 450
+                        requestMethod = "GET"
+                        val code = responseCode
+                        disconnect()
+                        code in 200..299
+                    }
+                }.getOrDefault(false)
+            }
+        }
+
         val payload = mapOf(
             "requestId" to requestId,
-            "slotNumber" to slot.slotNumber.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
+            "slotNumber" to safeSlot,
             "medicineName" to slot.displayName,
-            "quantity" to quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS),
-            "status" to "pending",
+            "quantity" to safeQty,
+            "status" to if (lanDelivered) "completed" else "pending",
             "requestedAtMs" to ServerValue.TIMESTAMP
         )
         rtdb.getReference("$base/manualCommand").setValue(payload).await()
+        return lanDelivered
     }
 
     /**
@@ -735,6 +770,8 @@ class FirebaseRepository(
     }
 
     companion object {
+        @Volatile
+        private var persistenceConfigured = false
         const val DEFAULT_DEVICE_ID = "MEDI_001"
 
         fun defaultSlot(slotNumber: Int): DispenserSlot = when (slotNumber) {

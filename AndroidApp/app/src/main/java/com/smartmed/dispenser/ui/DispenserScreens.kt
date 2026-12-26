@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -85,10 +86,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,6 +128,7 @@ import androidx.compose.ui.unit.sp
 import com.smartmed.dispenser.model.DeviceStatus
 import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.MedicineAlarm
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -658,6 +663,13 @@ private fun HomeDashboardScreen(
 
     val lowStockCount = remember(state.slots) { state.slots.count { it.isAssigned && !it.filled } }
     val online = state.isHardwareOnline
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     val dropLogsItemIndex = 6 +
         (if (orderedAlarms.isEmpty()) 1 else orderedAlarms.size) +
         2 + state.slots.size + 1 +
@@ -1066,45 +1078,62 @@ private fun HomeDashboardScreen(
                 color = SoftCard,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    state.slots.forEach { slot ->
-                        val isCurrent = online && state.deviceStatus.currentSlot == slot.slotNumber
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        slot.filled -> ForestTeal
-                                        else -> Color.White
-                                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        state.slots.forEach { slot ->
+                            val isCurrent = online && state.deviceStatus.currentSlot == slot.slotNumber
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            slot.filled -> ForestTeal
+                                            else -> Color.White
+                                        }
+                                    )
+                                    .border(
+                                        width = if (isCurrent) 2.5.dp else 1.5.dp,
+                                        color = when {
+                                            isCurrent -> WarmGold
+                                            slot.filled -> ForestTeal
+                                            else -> Color(0xFFCBD5E1)
+                                        },
+                                        shape = CircleShape
+                                    )
+                                    .clickable { editingSlot = slot },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${slot.slotNumber}",
+                                    color = if (slot.filled) Color.White else InkMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
-                                .border(
-                                    width = if (isCurrent) 2.5.dp else 1.5.dp,
-                                    color = when {
-                                        isCurrent -> WarmGold
-                                        slot.filled -> ForestTeal
-                                        else -> Color(0xFFCBD5E1)
-                                    },
-                                    shape = CircleShape
-                                )
-                                .clickable { editingSlot = slot },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "${slot.slotNumber}",
-                                color = if (slot.filled) Color.White else InkMuted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            }
                         }
                     }
+                    Text(
+                        text = if (online) {
+                            val curSlot = state.deviceStatus.currentSlot.coerceIn(1, 8)
+                            "Active Position: Slot $curSlot/8 (${(curSlot - 1) * 45}°) · State: ${state.deviceStatus.dispensingState}"
+                        } else {
+                            "Offline mode — changes sync automatically when ESP8266 connects"
+                        },
+                        color = if (online) ForestTeal else InkMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
                 }
             }
         }
@@ -1360,6 +1389,20 @@ private fun HomeDashboardScreen(
                                     color = ForestTeal,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                val countdownText = formatAlarmCountdown(alarm, nowMs)
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (alarm.enabled) Color.White else Color(0xFFE5E7EB),
+                                    modifier = Modifier.padding(top = 3.dp)
+                                ) {
+                                    Text(
+                                        text = countdownText,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (alarm.enabled) StatusGreen else InkMuted,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
                                 if (alarm.skipDates.isNotEmpty()) {
                                     Text(
                                         text = "Skip: ${alarm.skipDates.joinToString(", ")}",
@@ -1995,6 +2038,7 @@ private fun BottomNavIcon(
 // -----------------------------------------------------------------------------
 // Screen 3 (+ Tab): Set Alarm for Any of the 8 Customizable Slots
 // -----------------------------------------------------------------------------
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddAlarmScreen(
     slots: List<DispenserSlot>,
@@ -2003,8 +2047,8 @@ private fun AddAlarmScreen(
 ) {
     var selectedSlotNumber by remember { mutableIntStateOf(1) }
     var quantity by remember { mutableIntStateOf(1) }
-    var customTimeText by remember { mutableStateOf("08:00") }
-    val selectedTimes = remember { mutableStateListOf("08:00") }
+    var showClockPicker by remember { mutableStateOf(false) }
+    val selectedTimes = remember { mutableStateListOf<String>() }
     var notifyEnabled by remember { mutableStateOf(true) }
     var customSkipDate by remember { mutableStateOf("") }
     val skipDates = remember { mutableStateListOf<String>() }
@@ -2239,98 +2283,101 @@ private fun AddAlarmScreen(
                 }
             }
 
-            // 3. Multiple Alarm Times
-            Text("Alarm Times (Select Multiple)", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Row(
+            // 3. Multiple Alarm Times (Clock Picker with AM/PM — no pre-assigned presets)
+            Text("Alarm Times", color = InkDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Button(
+                onClick = { showClockPicker = true },
+                shape = RoundedCornerShape(22.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = WarmGold, contentColor = InkDark),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .height(52.dp)
             ) {
-                listOf("08:00", "09:00", "13:00", "18:00", "21:00").forEach { preset ->
-                    val picked = preset in selectedTimes
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (picked) WarmGold else SoftCard,
-                        modifier = Modifier.clickable {
-                            if (picked && selectedTimes.size > 1) selectedTimes.remove(preset)
-                            else if (!picked) selectedTimes.add(preset)
-                        }
-                    ) {
-                        Text(
-                            text = format12h(preset),
-                            color = InkDark,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
-                    }
-                }
+                Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Pick Time on Clock (AM / PM)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextField(
-                    value = customTimeText,
-                    onValueChange = { customTimeText = it },
-                    label = { Text("Custom Time (HH:mm)") },
-                    shape = RoundedCornerShape(20.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = SoftCard,
-                        unfocusedContainerColor = SoftCard,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
-                    ),
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                Button(
-                    onClick = {
-                        val t = customTimeText.trim()
-                        if (DispenserViewModel.isValidHhMm(t) && t !in selectedTimes) {
-                            selectedTimes.add(t)
-                        }
-                    },
-                    shape = RoundedCornerShape(20.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = ForestTeal),
-                    modifier = Modifier.height(52.dp)
+            if (selectedTimes.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SoftCard,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "No time added yet. Tap the clock button above to choose AM/PM.",
+                        color = InkMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
                 }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                selectedTimes.sorted().forEach { t ->
-                    Surface(shape = RoundedCornerShape(14.dp), color = ForestTeal) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(format12h(t), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            if (selectedTimes.size > 1) {
-                                Spacer(Modifier.width(5.dp))
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    selectedTimes.sorted().forEach { t ->
+                        Surface(shape = RoundedCornerShape(14.dp), color = ForestTeal) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(format12h(t), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.width(6.dp))
                                 Icon(
                                     Icons.Rounded.Close,
                                     contentDescription = "Remove",
                                     tint = WarmGold,
                                     modifier = Modifier
-                                        .size(14.dp)
+                                        .size(15.dp)
                                         .clickable { selectedTimes.remove(t) }
                                 )
                             }
                         }
                     }
                 }
+            }
+
+            if (showClockPicker) {
+                val nowCal = Calendar.getInstance()
+                val pickerState = rememberTimePickerState(
+                    initialHour = nowCal.get(Calendar.HOUR_OF_DAY),
+                    initialMinute = nowCal.get(Calendar.MINUTE),
+                    is24Hour = false
+                )
+                AlertDialog(
+                    onDismissRequest = { showClockPicker = false },
+                    title = { Text("Select Alarm Time", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            TimePicker(state = pickerState)
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val formatted = String.format(Locale.US, "%02d:%02d", pickerState.hour, pickerState.minute)
+                                if (formatted !in selectedTimes) {
+                                    selectedTimes.add(formatted)
+                                }
+                                showClockPicker = false
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestTeal)
+                        ) {
+                            Text("Add Time", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showClockPicker = false }) {
+                            Text("Cancel")
+                        }
+                    }
+                )
             }
 
             // 4. Signature Notification Bell Toggle
@@ -2904,7 +2951,7 @@ private fun SettingsHardwareScreen(
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/8  ·  180° Gate: ${state.deviceStatus.dispensingState}",
+                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/8 (${(state.deviceStatus.currentSlot - 1) * 45}°)  ·  180° Gate: ${state.deviceStatus.dispensingState}",
                                 color = InkDark,
                                 fontSize = 12.sp
                             )
@@ -3192,4 +3239,52 @@ private fun maskApiKey(key: String): String {
 private fun formatTimestampMs(tsMs: Long): String {
     if (tsMs <= 0L) return "Just now"
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(tsMs))
+}
+
+private fun formatAlarmCountdown(alarm: MedicineAlarm, nowMs: Long): String {
+    if (!alarm.enabled) return "Paused"
+    if (alarm.times.isEmpty()) return "No time set"
+
+    val ymdFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    var bestDiffMs = Long.MAX_VALUE
+
+    for (timeStr in alarm.times) {
+        val parts = timeStr.split(":")
+        val hour = parts.getOrNull(0)?.toIntOrNull() ?: continue
+        val minute = parts.getOrNull(1)?.toIntOrNull() ?: continue
+        if (hour !in 0..23 || minute !in 0..59) continue
+
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+
+        // Advance up to 14 days to skip past times and configured skipDates
+        for (dayOff in 0..14) {
+            if (cal.timeInMillis > nowMs && ymdFmt.format(cal.time) !in alarm.skipDates) {
+                val diff = cal.timeInMillis - nowMs
+                if (diff < bestDiffMs) bestDiffMs = diff
+                break
+            }
+            cal.add(Calendar.DAY_OF_MONTH, 1)
+        }
+    }
+
+    if (bestDiffMs == Long.MAX_VALUE) return "No upcoming date"
+    val totalSeconds = (bestDiffMs + 999L) / 1_000L
+    val days = totalSeconds / 86_400L
+    val hours = (totalSeconds % 86_400L) / 3_600L
+    val mins = (totalSeconds % 3_600L) / 60L
+    val secs = totalSeconds % 60L
+
+    return when {
+        days > 0 -> "Triggers in ${days}d ${hours}h ${mins}m"
+        hours > 0 -> "Triggers in ${hours}h ${mins}m"
+        mins > 0 -> "Triggers in ${mins}m ${String.format(Locale.US, "%02d", secs)}s"
+        secs > 0 -> "Triggers in ${secs}s"
+        else -> "Triggering now..."
+    }
 }
