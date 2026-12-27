@@ -249,8 +249,7 @@ fun DispenserAppRoot(
                     AppPage.Settings -> SettingsHardwareScreen(
                         state = state,
                         onSignOut = onFullSignOut,
-                        onCopyApiKey = { viewModel.showStatusMessage("Permanent API key copied for ESP8266") },
-                        onRegenerateApiKey = viewModel::regenerateApiKey,
+                        onCopyApiKey = { viewModel.showStatusMessage("API key copied for ESP8266") },
                         onSaveSlot = viewModel::saveSlot,
                         onSetAllSlotsFilled = viewModel::setAllSlotsFilled,
                         onUpdateDeviceId = viewModel::updateDeviceId,
@@ -624,8 +623,15 @@ private fun HomeDashboardScreen(
     onToggleAlarm: (String, Boolean) -> Unit,
     onDeleteAlarm: (String) -> Unit
 ) {
-    val firstName = remember(state.userName) {
-        state.userName.trim().substringBefore(" ").ifBlank { "Friend" }
+    val firstName = remember(state.userName, state.userEmail) {
+        state.userName.trim().takeUnless { it.equals("User", true) || it.equals("MediKit User", true) }
+            ?.substringBefore(" ").orEmpty().ifBlank {
+            state.userEmail.trim().substringBefore("@")
+                .split('.', '_', '-')
+                .firstOrNull { it.isNotBlank() }
+                ?.replaceFirstChar { it.uppercase(Locale.US) }
+                ?: "Friend"
+        }
     }
     val monthOptions = remember {
         val fmt = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
@@ -2478,7 +2484,6 @@ private fun SettingsHardwareScreen(
     state: DispenserUiState,
     onSignOut: () -> Unit,
     onCopyApiKey: () -> Unit,
-    onRegenerateApiKey: () -> Unit,
     onSaveSlot: (Int, String, String, Boolean) -> Unit,
     onSetAllSlotsFilled: (Boolean) -> Unit,
     onUpdateDeviceId: (String) -> Unit,
@@ -2487,7 +2492,6 @@ private fun SettingsHardwareScreen(
     var editingSlot by remember { mutableStateOf<DispenserSlot?>(null) }
     var deviceIdInput by remember(state.deviceId) { mutableStateOf(state.deviceId) }
     var showRawApiKey by remember { mutableStateOf(false) }
-    var showRegenerateConfirm by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val online = state.isHardwareOnline
 
@@ -2528,14 +2532,18 @@ private fun SettingsHardwareScreen(
                             }
                             Spacer(Modifier.width(12.dp))
                             Column {
+                                val resolvedName = state.userName.trim()
+                                    .takeUnless { it.equals("User", true) || it.equals("MediKit User", true) }
+                                    .takeUnless { it.isNullOrBlank() }
+                                    ?: state.userEmail.trim().ifBlank { "Email not available" }
                                 Text(
-                                    text = state.userName.ifBlank { "MediKit User" },
+                                    text = resolvedName,
                                     color = Color.White,
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = state.userEmail.ifBlank { "Google Account Linked" },
+                                    text = state.userEmail.ifBlank { "Email Linked" },
                                     color = Color(0xFFC4D3D0),
                                     fontSize = 12.sp
                                 )
@@ -2701,10 +2709,6 @@ private fun SettingsHardwareScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
                         Button(
                             onClick = {
                                 if (state.apiKey.isNotBlank()) {
@@ -2715,24 +2719,12 @@ private fun SettingsHardwareScreen(
                             enabled = state.apiKey.isNotBlank(),
                             shape = RoundedCornerShape(20.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = WarmGold, contentColor = InkDark),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Copy Key", fontWeight = FontWeight.Bold)
+                            Text("Copy API Key", fontWeight = FontWeight.Bold)
                         }
-
-                        OutlinedButton(
-                            onClick = { showRegenerateConfirm = true },
-                            enabled = !state.isLoading && state.apiKey.isNotBlank(),
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ForestTeal, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Regenerate", color = ForestTeal, fontWeight = FontWeight.Bold)
-                        }
-                    }
                 }
             }
         }
@@ -2904,7 +2896,7 @@ private fun SettingsHardwareScreen(
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/8  ·  180° Gate: ${state.deviceStatus.dispensingState}",
+                                text = "360° Rotor: Slot ${state.deviceStatus.currentSlot}/8 @ ${state.deviceStatus.wheelAngleDeg}°  ·  target ${state.deviceStatus.targetSlot}  ·  180° Gate: ${state.deviceStatus.dispensingState}",
                                 color = InkDark,
                                 fontSize = 12.sp
                             )
@@ -3011,34 +3003,6 @@ private fun SettingsHardwareScreen(
         )
     }
 
-    if (showRegenerateConfirm) {
-        AlertDialog(
-            onDismissRequest = { showRegenerateConfirm = false },
-            title = { Text("Regenerate API Key?") },
-            text = {
-                Text(
-                    "Regenerating your API key will migrate your dispenser data to a new key and revoke ${maskApiKey(state.apiKey)}. Update USER_API_KEY in SmartMedicineDispenser.ino or via Serial (APIKEY <new_key>)."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showRegenerateConfirm = false
-                        showRawApiKey = false
-                        onRegenerateApiKey()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C))
-                ) {
-                    Text("Regenerate", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRegenerateConfirm = false }) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
 }
 
 @Composable

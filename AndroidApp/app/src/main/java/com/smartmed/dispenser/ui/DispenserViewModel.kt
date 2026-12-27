@@ -1,6 +1,7 @@
 package com.smartmed.dispenser.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartmed.dispenser.data.FirebaseRepository
@@ -9,6 +10,7 @@ import com.smartmed.dispenser.model.DispenserAnalytics
 import com.smartmed.dispenser.model.DispenserSlot
 import com.smartmed.dispenser.model.DispensingEvent
 import com.smartmed.dispenser.model.MedicineAlarm
+import com.smartmed.dispenser.model.UserProfile
 import com.smartmed.dispenser.notifications.AlarmScheduler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,6 +60,7 @@ class DispenserViewModel(
 ) : AndroidViewModel(application) {
 
     private val repository = FirebaseRepository()
+    private val sessionPrefs = application.getSharedPreferences(SESSION_PREFS_NAME, Context.MODE_PRIVATE)
     private val _uiState = MutableStateFlow(DispenserUiState())
     val uiState: StateFlow<DispenserUiState> = _uiState.asStateFlow()
 
@@ -72,23 +75,31 @@ class DispenserViewModel(
         viewModelScope.launch {
             repository.observeAuthUser().collect { user ->
                 if (user == null) {
-                    if (!manualFallbackSignedIn) {
-                        stopObservers()
-                        _uiState.value = DispenserUiState(isSignedIn = false)
-                    }
-                } else {
                     manualFallbackSignedIn = false
+                    stopObservers()
+                    _uiState.value = DispenserUiState(isSignedIn = false)
+                } else {
+                    val saved = loadPersistedSession()
+                    // Ignore anonymous FirebaseAuth callbacks when a real email session is active/persisted
+                    if (manualFallbackSignedIn && user.email.isNullOrBlank() && saved != null) {
+                        return@collect
+                    }
+                    val preferredName = saved?.name?.takeIf { it.isNotBlank() }
+                    val preferredEmail = saved?.email?.takeIf { it.isNotBlank() && it != "user@medikit.app" }
                     _uiState.update {
                         it.copy(
                             isSignedIn = true,
                             userId = user.uid,
-                            userName = user.displayName.orEmpty(),
-                            userEmail = user.email.orEmpty(),
-                            isLoading = true
+                            userName = user.displayName?.takeIf { n -> n.isNotBlank() } ?: preferredName.orEmpty(),
+                            userEmail = user.email?.takeIf { e -> e.isNotBlank() } ?: preferredEmail.orEmpty(),
+                            isLoading = saved == null
                         )
                     }
-                    val profile = runCatching { repository.ensurePermanentApiKey(user) }.getOrNull()
+                    val profile = runCatching {
+                        repository.ensurePermanentApiKey(user, preferredName, preferredEmail)
+                    }.getOrNull()
                     if (profile != null) {
+                        savePersistedSession(profile)
                         _uiState.update {
                             it.copy(
                                 userName = profile.name,
@@ -99,6 +110,8 @@ class DispenserViewModel(
                             )
                         }
                         loadLinkedDevice(profile.uid, profile.apiKey)
+                    } else if (saved != null) {
+                        loadLinkedDevice(saved.uid, saved.apiKey)
                     } else {
                         loadLinkedDevice(user.uid, _uiState.value.apiKey)
                     }
@@ -258,6 +271,7 @@ class DispenserViewModel(
         launchAction("Signed in with Google — API key synced") {
             val profile = repository.signInWithGoogleIdToken(idToken, preferredName, preferredEmail)
             manualFallbackSignedIn = true
+            savePersistedSession(profile)
             _uiState.update {
                 it.copy(
                     isSignedIn = true,
@@ -278,28 +292,14 @@ class DispenserViewModel(
         accountEmail: String?,
         reason: String
     ) {
-        launchAction(reason) {
-            val profile = repository.signInAnonymouslyOrFallback(accountName, accountEmail)
-            manualFallbackSignedIn = true
-            _uiState.update {
-                it.copy(
-                    isSignedIn = true,
-                    userId = profile.uid,
-                    userName = profile.name,
-                    userEmail = profile.email,
-                    apiKey = profile.apiKey,
-                    apiKeyStatus = profile.apiKeyStatus,
-                    apiKeyCreatedAt = profile.apiKeyCreatedAt
-                )
-            }
-            loadLinkedDevice(profile.uid, profile.apiKey)
-        }
+        showError("$reason: Firebase did not authenticate this Google account.")
     }
 
     fun signIn(email: String, password: String) {
         launchAction("Signed in — API key synced") {
             val profile = repository.signIn(email, password)
             manualFallbackSignedIn = true
+            savePersistedSession(profile)
             _uiState.update {
                 it.copy(
                     isSignedIn = true,
@@ -319,6 +319,7 @@ class DispenserViewModel(
         launchAction("Account created — API key ready") {
             val profile = repository.register(email, password, fullName)
             manualFallbackSignedIn = true
+            savePersistedSession(profile)
             _uiState.update {
                 it.copy(
                     isSignedIn = true,
@@ -334,29 +335,11 @@ class DispenserViewModel(
         }
     }
 
-    fun regenerateApiKey() {
-        val state = _uiState.value
-        if (state.userId.isBlank()) return
-        launchAction("API key regenerated — update USER_API_KEY on ESP8266") {
-            val updated = repository.regenerateApiKey(
-                userId = state.userId,
-                currentApiKey = state.apiKey,
-                deviceId = state.deviceId
-            )
-            _uiState.update {
-                it.copy(
-                    apiKey = updated.apiKey,
-                    apiKeyStatus = updated.apiKeyStatus,
-                    apiKeyCreatedAt = updated.apiKeyCreatedAt
-                )
-            }
-            startDeviceObservers(updated.apiKey, state.deviceId)
-        }
-    }
-
     fun signOut() {
         manualFallbackSignedIn = false
+        clearPersistedSession()
         stopObservers()
+        AlarmScheduler.syncAlarms(getApplication(), emptyList())
         runCatching { repository.signOut() }
         _uiState.value = DispenserUiState(isSignedIn = false)
     }
@@ -590,14 +573,25 @@ class DispenserViewModel(
                 }
             }
         } else {
+            val localIp = state.deviceStatus.localIp
             _uiState.update {
-                it.copy(statusMessage = "Moving $devId to Slot ${slot.slotNumber} (${slot.displayName})...")
+                it.copy(statusMessage = "Command sent — moving $devId to Slot ${slot.slotNumber} (${slot.displayName})...")
             }
             viewModelScope.launch {
-                runCatching {
-                    repository.sendManualDropCommand(apiKey, devId, slot, dropQty)
-                }.onFailure {
-                    showError("Failed to send drop command to hardware.")
+                val localAccepted = if (localIp.isNotBlank()) {
+                    runCatching { repository.sendLocalDropCommand(localIp, apiKey, slot, dropQty) }
+                        .getOrDefault(false)
+                } else false
+                if (localAccepted) {
+                    showStatusMessage("Hardware accepted Slot ${slot.slotNumber} immediately")
+                } else {
+                    runCatching {
+                        repository.sendManualDropCommand(apiKey, devId, slot, dropQty)
+                    }.onSuccess {
+                        showStatusMessage("Command queued for Slot ${slot.slotNumber}")
+                    }.onFailure {
+                        showError("Failed to send drop command to hardware.")
+                    }
                 }
             }
         }
@@ -633,7 +627,48 @@ class DispenserViewModel(
         }
     }
 
+    private fun savePersistedSession(profile: UserProfile) {
+        sessionPrefs.edit()
+            .putBoolean(KEY_IS_SIGNED_IN, true)
+            .putString(KEY_UID, profile.uid)
+            .putString(KEY_NAME, profile.name)
+            .putString(KEY_EMAIL, profile.email)
+            .putString(KEY_API_KEY, profile.apiKey)
+            .putString(KEY_API_STATUS, profile.apiKeyStatus)
+            .putLong(KEY_API_CREATED_AT, profile.apiKeyCreatedAt)
+            .apply()
+    }
+
+    private fun loadPersistedSession(): UserProfile? {
+        if (!sessionPrefs.getBoolean(KEY_IS_SIGNED_IN, false)) return null
+        val uid = sessionPrefs.getString(KEY_UID, "").orEmpty()
+        val apiKey = sessionPrefs.getString(KEY_API_KEY, "").orEmpty()
+        if (uid.isBlank() || apiKey.isBlank()) return null
+        return UserProfile(
+            uid = uid,
+            name = sessionPrefs.getString(KEY_NAME, "").orEmpty(),
+            email = sessionPrefs.getString(KEY_EMAIL, "").orEmpty(),
+            apiKey = apiKey,
+            apiKeyStatus = sessionPrefs.getString(KEY_API_STATUS, "active").orEmpty().ifBlank { "active" },
+            apiKeyCreatedAt = sessionPrefs.getLong(KEY_API_CREATED_AT, 0L)
+        )
+    }
+
+    private fun clearPersistedSession() {
+        sessionPrefs.edit().clear().apply()
+    }
+
     companion object {
+        private const val SESSION_PREFS_NAME = "medikit_session_prefs"
+        private const val KEY_IS_SIGNED_IN = "is_signed_in"
+        private const val KEY_UID = "uid"
+        private const val KEY_NAME = "name"
+        private const val KEY_EMAIL = "email"
+        private const val KEY_API_KEY = "api_key"
+        private const val KEY_API_STATUS = "api_status"
+        private const val KEY_API_CREATED_AT = "api_created_at"
+        private const val KEY_DEVICE_ID = "device_id"
+
         fun isValidHhMm(value: String): Boolean {
             val parts = value.trim().split(":")
             if (parts.size != 2) return false

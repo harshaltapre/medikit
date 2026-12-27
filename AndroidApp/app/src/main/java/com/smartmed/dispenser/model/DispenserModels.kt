@@ -23,11 +23,15 @@ data class DeviceStatus(
     val dispensingState: String = "idle",
     val slotFilledMask: Int = 0x07, // 8 bits: bit 0 = Slot 1 ... bit 7 = Slot 8
     val currentSlot: Int = 1,       // 1..8
+    val previousSlot: Int = 1,
+    val targetSlot: Int = 1,
+    val wheelAngleDeg: Int = 0,     // Persisted physical center angle for currentSlot
     val totalSlots: Int = TOTAL_SLOTS,
     val syncedAlarmCount: Int = 0,
     val syncedRevision: Long = 0L,
     val syncedSlotsRevision: Long = 0L,
     val wifiRssi: Int = 0,
+    val localIp: String = "",
     val pendingOfflineEvents: Int = 0
 ) {
     val isOnline: Boolean

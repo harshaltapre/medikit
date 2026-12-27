@@ -16,9 +16,15 @@ import com.smartmed.dispenser.model.DispensingEvent
 import com.smartmed.dispenser.model.MedicineAlarm
 import com.smartmed.dispenser.model.UserProfile
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.tasks.await
+import java.net.HttpURLConnection
+import java.net.URLEncoder
+import java.net.URL
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -67,38 +73,33 @@ class FirebaseRepository(
         preferredName: String? = null,
         preferredEmail: String? = null
     ): UserProfile {
-        val user = runCatching {
-            val cred = GoogleAuthProvider.getCredential(idToken, null)
-            auth.signInWithCredential(cred).await().user
-        }.getOrNull()
-
-        return if (user != null) {
-            ensurePermanentApiKey(user, preferredName)
-        } else {
-            signInAnonymouslyOrFallback(preferredName, preferredEmail)
-        }
+        val credential = GoogleAuthProvider.getCredential(idToken, null)
+        val user = auth.signInWithCredential(credential).await().user
+            ?: error("Firebase returned no authenticated Google user")
+        return ensurePermanentApiKey(user, preferredName, preferredEmail)
     }
 
     suspend fun signIn(email: String, password: String): UserProfile {
-        val cleanEmail = email.trim()
-        val existing = runCatching {
+        val cleanEmail = email.trim().lowercase(Locale.US)
+        val existingAttempt = runCatching {
             auth.signInWithEmailAndPassword(cleanEmail, password).await().user
-        }.getOrNull()
-        if (existing != null) return ensurePermanentApiKey(existing)
+        }
+        val existing = existingAttempt.getOrNull()
+        if (existing != null) return ensurePermanentApiKey(existing, preferredEmail = cleanEmail)
 
-        val created = runCatching {
+        val createdAttempt = runCatching {
             auth.createUserWithEmailAndPassword(cleanEmail, password).await().user
-        }.getOrNull()
-        if (created != null) return ensurePermanentApiKey(created)
+        }
+        val created = createdAttempt.getOrNull()
+        if (created != null) return ensurePermanentApiKey(created, preferredEmail = cleanEmail)
 
-        val name = cleanEmail.substringBefore("@")
-            .replaceFirstChar { it.uppercase(Locale.US) }
-            .ifBlank { "User" }
-        return signInAnonymouslyOrFallback(name, cleanEmail)
+        throw createdAttempt.exceptionOrNull()
+            ?: existingAttempt.exceptionOrNull()
+            ?: IllegalStateException("Firebase email authentication failed")
     }
 
     suspend fun register(email: String, password: String, fullName: String): UserProfile {
-        val cleanEmail = email.trim()
+        val cleanEmail = email.trim().lowercase(Locale.US)
         val cleanName = fullName.trim()
         val created = runCatching {
             val u = auth.createUserWithEmailAndPassword(cleanEmail, password).await().user
@@ -111,81 +112,59 @@ class FirebaseRepository(
             }
             u
         }.getOrNull()
-        if (created != null) return ensurePermanentApiKey(created, cleanName)
+        if (created != null) return ensurePermanentApiKey(created, cleanName, cleanEmail)
 
-        return signIn(cleanEmail, password)
+        throw IllegalStateException("Firebase account creation failed")
     }
 
     suspend fun signInAnonymouslyOrFallback(
         preferredName: String? = null,
         preferredEmail: String? = null
     ): UserProfile {
-        val anon = runCatching { auth.signInAnonymously().await().user }.getOrNull()
-        if (anon != null) return ensurePermanentApiKey(anon, preferredName)
-
-        val seed = preferredEmail?.trim()?.takeIf { it.isNotEmpty() } ?: "medikit_local_user"
-        val uid = "uid_" + UUID.nameUUIDFromBytes(seed.toByteArray()).toString().replace("-", "").take(20)
-        val displayName = preferredName?.takeIf { it.isNotBlank() }
-            ?: preferredEmail?.substringBefore("@")?.replaceFirstChar { it.uppercase(Locale.US) }
-            ?: "User"
-        val email = preferredEmail?.takeIf { it.isNotBlank() } ?: "user@medikit.app"
-
-        val rtdbKeySnap = runCatching { rtdb.getReference("users/$uid/apiKey").get().await() }.getOrNull()
-        var apiKey = runCatching {
-            rtdbKeySnap?.child("key")?.getValue(String::class.java)?.trim().orEmpty()
-        }.getOrDefault("")
-        if (apiKey.isEmpty()) {
-            apiKey = generateSecureApiKey(uid = uid, isRegeneration = false)
-        }
-        val status = runCatching {
-            rtdbKeySnap?.child("status")?.getValue(String::class.java)?.trim().orEmpty()
-        }.getOrDefault("").ifEmpty { "active" }
-        val createdAt = runCatching {
-            rtdbKeySnap?.child("createdAt")?.getValue(Long::class.java) ?: 0L
-        }.getOrDefault(0L).let { if (it > 0L) it else System.currentTimeMillis() }
-
-        runCatching {
-            rtdb.reference.updateChildren(
-                mapOf(
-                    "users/$uid/apiKey/key" to apiKey,
-                    "users/$uid/apiKey/status" to status,
-                    "users/$uid/apiKey/createdAt" to createdAt,
-                    "users/$uid/profile/name" to displayName,
-                    "users/$uid/profile/email" to email,
-                    "users/$uid/profile/lastLoginAt" to ServerValue.TIMESTAMP,
-                    "apiKeys/$apiKey/uid" to uid,
-                    "apiKeys/$apiKey/email" to email,
-                    "apiKeys/$apiKey/status" to status,
-                    "apiKeys/$apiKey/createdAt" to createdAt
-                )
-            ).await()
-        }
-
-        return UserProfile(
-            uid = uid,
-            name = displayName,
-            email = email,
-            apiKey = apiKey,
-            apiKeyStatus = status,
-            apiKeyCreatedAt = createdAt
-        )
+        throw IllegalStateException("Anonymous or fabricated profiles are disabled. Authenticate with Firebase first.")
     }
 
     suspend fun ensurePermanentApiKey(
         user: FirebaseUser,
-        preferredName: String? = null
+        preferredName: String? = null,
+        preferredEmail: String? = null
     ): UserProfile {
         val uid = user.uid
+        val email = (preferredEmail?.takeIf { it.isNotBlank() } ?: user.email.orEmpty())
+            .trim()
+            .lowercase(Locale.US)
+
+        val storedProfileName = runCatching {
+            rtdb.getReference("users/$uid/profile/name").get().await().getValue(String::class.java)
+        }.getOrNull()?.trim().orEmpty()
+
         val displayName = preferredName?.takeIf { it.isNotBlank() }
             ?: user.displayName?.takeIf { it.isNotBlank() }
-            ?: user.email?.substringBefore("@")?.replaceFirstChar { it.uppercase(Locale.US) }
-            ?: "User"
-        val email = user.email ?: ""
+            ?: storedProfileName.takeIf { it.isNotBlank() }
+            ?: displayNameFromEmail(email)
 
-        val rtdbKeySnap = runCatching {
-            rtdb.getReference("users/$uid/apiKey").get().await()
-        }.getOrNull()
+        return resolveOrCreateEmailApiKey(uid = uid, displayName = displayName, email = email)
+    }
 
+    private suspend fun resolveOrCreateEmailApiKey(
+        uid: String,
+        displayName: String,
+        email: String
+    ): UserProfile {
+        val normEmail = email.trim().lowercase(Locale.US)
+        val eHash = if (normEmail.isNotBlank()) emailHash(normEmail) else ""
+
+        val emailSnap = if (eHash.isNotEmpty()) {
+            runCatching { rtdb.getReference("emailKeys/$eHash").get().await() }.getOrNull()
+        } else null
+
+        val rtdbKeySnap = if (eHash.isEmpty()) {
+            runCatching { rtdb.getReference("users/$uid/apiKey").get().await() }.getOrNull()
+        } else null
+
+        val emailBoundKey = runCatching {
+            emailSnap?.child("apiKey")?.getValue(String::class.java)?.trim().orEmpty()
+        }.getOrDefault("")
         val structuredKey = runCatching {
             rtdbKeySnap?.child("key")?.getValue(String::class.java)?.trim().orEmpty()
         }.getOrDefault("")
@@ -193,44 +172,77 @@ class FirebaseRepository(
             runCatching { rtdbKeySnap?.getValue(String::class.java)?.trim().orEmpty() }.getOrDefault("")
         } else ""
 
-        var apiKey = structuredKey.ifEmpty { legacyKey }
+        // Email is the identity boundary. Never reuse a UID-bound or legacy
+        // key when a real email is available; different emails must resolve to
+        // different permanent keys.
+        var apiKey = if (normEmail.isNotBlank()) emailBoundKey else structuredKey.ifEmpty { legacyKey }
         var apiKeyStatus = runCatching {
-            rtdbKeySnap?.child("status")?.getValue(String::class.java)?.trim().orEmpty()
+            emailSnap?.child("status")?.getValue(String::class.java)?.trim()
+                ?: rtdbKeySnap?.child("status")?.getValue(String::class.java)?.trim()
+                ?: ""
         }.getOrDefault("").ifEmpty { "active" }
+
         var createdAt = runCatching {
-            rtdbKeySnap?.child("createdAt")?.getValue(Long::class.java) ?: 0L
+            emailSnap?.child("createdAt")?.getValue(Long::class.java)
+                ?: rtdbKeySnap?.child("createdAt")?.getValue(Long::class.java)
+                ?: 0L
         }.getOrDefault(0L)
 
         if (apiKey.isEmpty()) {
-            apiKey = generateSecureApiKey(uid = uid, isRegeneration = false)
+            val keySeed = normEmail.ifBlank { uid }
+            apiKey = generateSecureApiKey(uid = keySeed, isRegeneration = false)
             apiKeyStatus = "active"
         }
         if (createdAt == 0L) {
             createdAt = System.currentTimeMillis()
         }
 
-        val updates = mapOf(
+        val updates = mutableMapOf<String, Any>(
             "users/$uid/apiKey/key" to apiKey,
             "users/$uid/apiKey/status" to apiKeyStatus,
             "users/$uid/apiKey/createdAt" to createdAt,
             "users/$uid/profile/name" to displayName,
-            "users/$uid/profile/email" to email,
+            "users/$uid/profile/email" to normEmail,
             "users/$uid/profile/lastLoginAt" to ServerValue.TIMESTAMP,
             "apiKeys/$apiKey/uid" to uid,
-            "apiKeys/$apiKey/email" to email,
+            "apiKeys/$apiKey/email" to normEmail,
             "apiKeys/$apiKey/status" to apiKeyStatus,
             "apiKeys/$apiKey/createdAt" to createdAt
         )
+        if (eHash.isNotEmpty()) {
+            updates["emailKeys/$eHash/apiKey"] = apiKey
+            updates["emailKeys/$eHash/email"] = normEmail
+            updates["emailKeys/$eHash/uid"] = uid
+            updates["emailKeys/$eHash/status"] = apiKeyStatus
+            updates["emailKeys/$eHash/createdAt"] = createdAt
+        }
         runCatching { rtdb.reference.updateChildren(updates).await() }
 
         return UserProfile(
             uid = uid,
             name = displayName,
-            email = email,
+            email = normEmail,
             apiKey = apiKey,
             apiKeyStatus = apiKeyStatus,
             apiKeyCreatedAt = createdAt
         )
+    }
+
+    private fun emailHash(email: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(email.trim().lowercase(Locale.US).toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    private fun displayNameFromEmail(email: String): String {
+        val local = email.trim().substringBefore("@")
+        if (local.isBlank()) return "User"
+        return local.split('.', '_', '-')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { part ->
+                part.replaceFirstChar { it.uppercase(Locale.US) }
+            }
+            .ifBlank { "User" }
     }
 
     suspend fun regenerateApiKey(
@@ -401,6 +413,12 @@ class FirebaseRepository(
                 val mask = (snapshot.child("slotFilledMask").getValue(Long::class.java) ?: 0x07L).toInt() and 0xFF
                 val currentSlot = (snapshot.child("currentSlot").getValue(Long::class.java) ?: 1L)
                     .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+                val wheelAngleDeg = (snapshot.child("wheelAngleDeg").getValue(Long::class.java) ?: 0L)
+                    .toInt().coerceIn(0, 359)
+                val previousSlot = (snapshot.child("previousSlot").getValue(Long::class.java) ?: currentSlot.toLong())
+                    .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS)
+                val targetSlot = (snapshot.child("targetSlot").getValue(Long::class.java) ?: currentSlot.toLong())
+                    .toInt().coerceIn(1, DeviceStatus.TOTAL_SLOTS)
                 val totalSlots = (snapshot.child("totalSlots").getValue(Long::class.java) ?: DeviceStatus.TOTAL_SLOTS.toLong())
                     .toInt().coerceAtLeast(1)
                 val syncedCount = (snapshot.child("syncedAlarmCount").getValue(Long::class.java) ?: 0L)
@@ -408,6 +426,7 @@ class FirebaseRepository(
                 val syncedRev = snapshot.child("syncedRevision").getValue(Long::class.java) ?: 0L
                 val syncedSlotsRev = snapshot.child("slotsRevision").getValue(Long::class.java) ?: 0L
                 val rssi = (snapshot.child("wifiRssi").getValue(Long::class.java) ?: 0L).toInt()
+                val localIp = snapshot.child("localIp").getValue(String::class.java).orEmpty().trim()
                 val pendingEv = (snapshot.child("pendingOfflineEvents").getValue(Long::class.java) ?: 0L)
                     .toInt().coerceAtLeast(0)
                 trySend(
@@ -419,11 +438,15 @@ class FirebaseRepository(
                         dispensingState = state,
                         slotFilledMask = mask,
                         currentSlot = currentSlot,
+                        previousSlot = previousSlot,
+                        targetSlot = targetSlot,
+                        wheelAngleDeg = wheelAngleDeg,
                         totalSlots = totalSlots,
                         syncedAlarmCount = syncedCount,
                         syncedRevision = syncedRev,
                         syncedSlotsRevision = syncedSlotsRev,
                         wifiRssi = rssi,
+                        localIp = localIp,
                         pendingOfflineEvents = pendingEv
                     )
                 )
@@ -681,6 +704,35 @@ class FirebaseRepository(
             "requestedAtMs" to ServerValue.TIMESTAMP
         )
         rtdb.getReference("$base/manualCommand").setValue(payload).await()
+    }
+
+    /** Sends the command directly to the ESP8266 when both devices share Wi-Fi. */
+    suspend fun sendLocalDropCommand(
+        localIp: String,
+        apiKey: String,
+        slot: DispenserSlot,
+        quantity: Int = 1
+    ): Boolean = withContext(Dispatchers.IO) {
+        val safeIp = localIp.trim()
+        if (safeIp.isBlank() || safeIp.contains('/') || safeIp.contains(':')) return@withContext false
+        val requestId = "cmd_${System.currentTimeMillis()}"
+        val url = URL(
+            "http://$safeIp/drop?slot=${slot.slotNumber}" +
+                "&qty=${quantity.coerceIn(1, DeviceStatus.TOTAL_SLOTS)}" +
+                "&key=${URLEncoder.encode(apiKey.trim(), Charsets.UTF_8.name())}" +
+                "&reqId=$requestId"
+        )
+        val connection = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 350
+            readTimeout = 650
+            useCaches = false
+        }
+        try {
+            connection.responseCode in 200..299
+        } finally {
+            connection.disconnect()
+        }
     }
 
     /**

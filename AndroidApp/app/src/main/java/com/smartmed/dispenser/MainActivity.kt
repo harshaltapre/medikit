@@ -37,20 +37,13 @@ class MainActivity : ComponentActivity() {
                 if (!idToken.isNullOrBlank()) {
                     viewModel.signInWithGoogleIdToken(idToken, account.displayName, account.email)
                 } else {
-                    viewModel.signInWithGoogleFallback(
-                        accountName = account.displayName,
-                        accountEmail = account.email,
-                        reason = "Google session linked"
-                    )
+                    viewModel.showError("Google did not return a Firebase ID token. Please try again.")
                 }
             } catch (e: ApiException) {
                 when (e.statusCode) {
                     12501 -> viewModel.showError("Google Sign-In was cancelled.")
-                    else -> viewModel.signInWithGoogleFallback(
-                        accountName = null,
-                        accountEmail = null,
-                        reason = "Signed in with MediKit profile (code ${e.statusCode})"
-                    )
+                    10 -> viewModel.showError("Google Sign-In configuration is invalid for this build (code 10). Verify the Firebase Google provider and OAuth client.")
+                    else -> viewModel.showError("Google Sign-In failed (code ${e.statusCode}).")
                 }
             }
         }
@@ -92,19 +85,20 @@ class MainActivity : ComponentActivity() {
                 .requestEmail()
                 .build()
             googleSignInClient = GoogleSignIn.getClient(this, gso)
+
         }
     }
 
     private fun launchGoogleSignIn() {
         val client = googleSignInClient
         if (client == null) {
-            viewModel.signInWithGoogleFallback(null, null, "Signed in with MediKit profile")
+            viewModel.showError("Google Sign-In is unavailable. Check Firebase configuration.")
             return
         }
         runCatching {
             googleSignInLauncher.launch(client.signInIntent)
         }.onFailure {
-            viewModel.signInWithGoogleFallback(null, null, "Opened MediKit profile")
+            viewModel.showError("Could not open Google Sign-In.")
         }
     }
 
