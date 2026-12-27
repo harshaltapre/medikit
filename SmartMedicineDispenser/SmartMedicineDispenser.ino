@@ -33,6 +33,7 @@
  */
 
 #include <Arduino.h>
+#include <math.h>
 #include <Wire.h>
 #include <Servo.h>
 #include <EEPROM.h>
@@ -118,7 +119,9 @@ constexpr uint16_t HTTPS_TIMEOUT_MS                 = 2200U;
 constexpr uint32_t MIN_TLS_FREE_HEAP               = 16000UL;
 constexpr int32_t DEFAULT_TZ_OFFSET_SEC            = 19800; // IST (UTC+05:30) fallback until app sync
 constexpr size_t EEPROM_SIZE                       = 2048U;
-constexpr uint16_t EEPROM_MAGIC                    = 0x4D66U; // 'Mf' — v3.14 gate 90->0 right-side open
+constexpr uint16_t EEPROM_MAGIC_V1                 = 0x4D66U; // 'Mf' — legacy v3.14 layout
+constexpr uint16_t EEPROM_MAGIC                    = 0x4D67U; // 'Mg' — v3.15 position-aware FSM
+constexpr uint8_t EEPROM_STORAGE_VERSION           = 2U;
 
 // =============================================================================
 // 3. DATA STRUCTURES & GLOBAL STATE (Static Buffers, Zero Heap Fragmentation)
@@ -141,8 +144,74 @@ struct AlarmEntry {
   char skipDates[MAX_SKIP_DATES][11]; // "YYYY-MM-DD"
 };
 
+enum PositionConfidence : uint8_t {
+  POSITION_UNKNOWN = 0,
+  POSITION_ESTIMATED = 1,
+  POSITION_MANUALLY_CONFIRMED = 2
+};
+
+struct RotorCalibration {
+  uint16_t neutralPulseUs;
+  uint16_t clockwisePulseUs;
+  uint16_t anticlockwisePulseUs;
+  float clockwiseMsPer45;
+  float anticlockwiseMsPer45;
+  uint16_t clockwiseStartupMs;
+  uint16_t anticlockwiseStartupMs;
+  uint16_t stopSettleMs;
+};
+
+struct WheelPosition {
+  uint8_t previousSlot;              // 1..8
+  uint8_t currentSlot;               // 1..8 (last completed estimated slot)
+  uint8_t targetSlot;                // 1..8 (0 = none)
+  float currentAngle;                // 0..359.99°
+  float targetAngle;                 // 0..359.99°
+  float movementStartAngle;          // 0..359.99°
+  float signedMovementAngle;         // -180..+180°
+  uint32_t movementStartedAt;
+  uint32_t plannedMovementDuration;
+  bool movementInProgress;
+  PositionConfidence confidence;
+};
+
+struct PersistedStateV1 {
+  uint16_t magic;
+  uint16_t year;
+  uint8_t month;
+  uint8_t day;
+  uint8_t slotFilledMask;
+  uint16_t triggeredMask;
+  uint16_t servoMsPerSlot;
+  uint16_t servoCwMsPerSlot;
+  uint16_t servoCcwMsPerSlot;
+  uint16_t servoStopUs;
+  uint16_t servoCwUs;
+  uint16_t servoCcwUs;
+  uint16_t rotorStartupMs;
+  uint8_t gateClosedAngle;
+  uint8_t gateOpenAngle;
+  uint8_t lastSlotIdx;
+  uint8_t moveInProgress;
+  uint8_t positionConfidence;
+  uint8_t rotorInvertDir;
+  uint8_t irEnabled;
+  uint8_t irActiveLow;
+  uint16_t slotCenterDeg[NUM_SLOTS];
+  uint8_t alarmCount;
+  uint32_t syncedRevision;
+  uint32_t syncedSlotsRevision;
+  int32_t tzOffsetSec;
+  char apiKey[32];
+  char lastCmdReqId[32];
+  SlotData slots[NUM_SLOTS];
+  AlarmEntry alarms[MAX_ALARMS];
+  uint8_t checksum;
+};
+
 struct PersistedState {
   uint16_t magic;
+  uint8_t storageVersion;
   uint16_t year;
   uint8_t month;
   uint8_t day;
@@ -152,24 +221,29 @@ struct PersistedState {
   uint16_t servoCwMsPerSlot;    // Calibrated CW ms per 45° slot
   uint16_t servoCcwMsPerSlot;   // Calibrated CCW ms per 45° slot
   uint16_t servoStopUs;         // Neutral stop pulse (1400..1600 us)
-  uint16_t servoCwUs;           // Slow CW speed pulse (1000..1480 us)
-  uint16_t servoCcwUs;          // Slow CCW speed pulse (1520..2000 us)
+  uint16_t servoCwUs;           // CW speed pulse (1000..1480 us)
+  uint16_t servoCcwUs;          // CCW speed pulse (1520..2000 us)
   uint16_t rotorStartupMs;      // Fixed spin-up deadband added once per non-zero move (0..150 ms)
   uint8_t gateClosedAngle;      // 180° gate closed angle (0..180)
   uint8_t gateOpenAngle;        // 180° gate open angle (0..180)
-  uint8_t lastSlotIdx;          // Last aligned compartment index (0..7)
+  uint8_t lastSlotIdx;          // Last completed compartment index (0..7)
+  uint8_t previousSlotIdx;      // Previous completed compartment index (0..7)
+  uint8_t activeTargetSlotIdx;  // Target slot index during active operation (0..7)
   uint8_t moveInProgress;       // 1 while 360° wheel is rotating
-  uint8_t positionConfidence;   // 0 = UNKNOWN, 1 = ESTIMATED, 2 = IR_VERIFIED
+  uint8_t gateInProgress;       // 1 while 180° gate cycle is active
+  uint8_t positionConfidence;   // 0 = UNKNOWN, 1 = ESTIMATED, 2 = MANUALLY_CONFIRMED
   uint8_t rotorInvertDir;       // 0 = normal CW/CCW, 1 = inverted
   uint8_t irEnabled;            // 1 = count D6 IR compartment markers, 0 = timed fallback
   uint8_t irActiveLow;          // 1 = marker triggers LOW (typical TCRT5000), 0 = HIGH
-  uint16_t slotCenterDeg[NUM_SLOTS]; // Custom center angle (0..359°) per slot from Slot 1 = 0°
+  float slotCenterDeg[NUM_SLOTS]; // Custom center angle (0..359°) per slot from Slot 1 = 0°
   uint8_t alarmCount;
   uint32_t syncedRevision;      // Confirms latest alarm sync revision from app
   uint32_t syncedSlotsRevision; // Confirms latest 8-slot medicine assignment revision
   int32_t tzOffsetSec;          // Local timezone offset from UTC in seconds
   char apiKey[32];              // Permanent user API key ("SMD-...")
   char lastCmdReqId[32];        // Persisted last manualCommand requestId
+  char activeReqId[32];         // Active operation requestId
+  char lastResult[32];          // Last mechanical execution outcome
   SlotData slots[NUM_SLOTS];
   AlarmEntry alarms[MAX_ALARMS];
   uint8_t checksum;
@@ -179,6 +253,8 @@ static_assert(sizeof(PersistedState) <= EEPROM_SIZE, "PersistedState exceeds EEP
 struct SlotJob {
   uint8_t slotIdx; // 0..7
   char source[16];
+  char requestId[32];
+  bool isManualCmd;
 };
 
 struct PendingHistoryEvent {
@@ -192,15 +268,27 @@ struct PendingHistoryEvent {
   uint32_t epochSec;
 };
 
-enum ServoState : uint8_t {
-  SERVO_IDLE = 0,
-  SERVO_ROTATING,
-  SERVO_ROTOR_UNJAM,
-  SERVO_ROTOR_BRAKE,
-  SERVO_ROTOR_SETTLE,
-  SERVO_GATE_OPEN,
-  SERVO_GATE_CLOSING,
-  SERVO_DONE
+enum class DispenseState : uint8_t {
+  IDLE = 0,
+  VALIDATE_COMMAND,
+  CLOSE_GATE_INITIAL,
+  WAIT_GATE_CLOSED,
+  CHECK_POSITION,
+  CALCULATE_MOVEMENT,
+  PERSIST_MOVEMENT_START,
+  ROTOR_START,
+  ROTOR_RUNNING,
+  ROTOR_STOP,
+  ROTOR_SETTLING,
+  PERSIST_POSITION,
+  GATE_OPENING,
+  GATE_OPEN_HOLD,
+  GATE_CLOSING,
+  GATE_CLOSE_SETTLING,
+  COMPLETE,
+  FAULT,
+  POSITION_UNKNOWN_STATE,
+  OUTCOME_UNKNOWN
 };
 
 enum CloudState : uint8_t {
@@ -226,7 +314,8 @@ DateTime currentRtcNow() {
 
 Servo rotorServo; // 360° continuous rotation servo (D5 / GPIO 14)
 Servo gateServo;  // 180° positional gate servo (D7 / GPIO 13)
-ServoState servoState = SERVO_IDLE;
+DispenseState dispenseState = DispenseState::IDLE;
+WheelPosition wheelPos{1U, 1U, 0U, 0.0f, 0.0f, 0.0f, 0.0f, 0UL, 0UL, false, POSITION_ESTIMATED};
 uint8_t currentSlotIdx = 0;
 int8_t activeSlot = -1;
 uint8_t previousSlotIdx = 0;
@@ -234,8 +323,17 @@ uint8_t targetSlotIdx = 0;
 bool rotorInvertDir = false;
 bool lastMoveWasCw = true;
 bool gateShakeDone = false;
+bool gateCommandedOpen = false;
+bool rotorBrakeDetached = false;
 unsigned long rotationDurationMs = 0;
 unsigned long servoStateMs = 0;
+uint32_t fsmStateEnteredAt = 0;
+uint32_t gateCycleStartMs = 0;
+uint32_t cmdReceivedMs = 0;
+uint32_t lastActualRotorMs = 0;
+uint32_t lastStopDelayMs = 0;
+char pendingManualAckStatus[28] = "";
+bool hasPendingManualAck = false;
 uint8_t targetIrPulses = 0;
 uint8_t irPulseCount = 0;
 uint8_t irRetryCount = 0;
@@ -265,7 +363,7 @@ uint8_t eventHead = 0, eventTail = 0, eventCount = 0;
 
 // Shared static buffers for zero-fragmentation HTTP/JSON formatting
 char urlBuf[256];
-char jsonBuf[512];
+char jsonBuf[768];
 
 bool wifiConfigured = false;
 bool wifiWasConnected = false;
@@ -312,7 +410,7 @@ void blinkStartupLed() {
 
 void updateStatusLed() {
   unsigned long nowMs = millis();
-  if (servoState != SERVO_IDLE) {
+  if (isMechanicalActive()) {
     if (nowMs - lastLedMs >= 150UL) {
       lastLedMs = nowMs;
       setStatusLed(!ledState);
@@ -378,6 +476,26 @@ void logCloudError(const __FlashStringHelper* op, int code) {
 // =============================================================================
 // 5. EEPROM PERSISTENCE HELPERS (Single Buffer, XOR Checksummed)
 // =============================================================================
+uint8_t computeChecksumV1(const PersistedStateV1& s) {
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&s);
+  uint8_t sum = 0x5AU;
+  for (size_t i = 0; i < offsetof(PersistedStateV1, checksum); ++i) {
+    sum ^= bytes[i];
+  }
+  return sum;
+}
+
+bool isValidStateV1(const PersistedStateV1& s) {
+  return s.magic == EEPROM_MAGIC_V1 &&
+         s.checksum == computeChecksumV1(s) &&
+         s.alarmCount <= MAX_ALARMS &&
+         s.servoMsPerSlot >= 30U && s.servoMsPerSlot <= 2000U &&
+         s.year >= 2024U && s.year <= 2099U &&
+         s.month >= 1U && s.month <= 12U &&
+         s.day >= 1U && s.day <= 31U &&
+         s.tzOffsetSec >= -50400 && s.tzOffsetSec <= 50400;
+}
+
 uint8_t computeChecksum(const PersistedState& s) {
   const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&s);
   uint8_t sum = 0x5AU;
@@ -389,6 +507,7 @@ uint8_t computeChecksum(const PersistedState& s) {
 
 bool isValidState(const PersistedState& s) {
   return s.magic == EEPROM_MAGIC &&
+         s.storageVersion == EEPROM_STORAGE_VERSION &&
          s.checksum == computeChecksum(s) &&
          s.alarmCount <= MAX_ALARMS &&
          s.servoMsPerSlot >= 30U && s.servoMsPerSlot <= 2000U &&
@@ -421,34 +540,87 @@ uint8_t countFilledSlots() {
   return cnt;
 }
 
+float normalizeAngle(float angle) {
+  if (!isfinite(angle)) return 0.0f;
+  angle = fmodf(angle, 360.0f);
+  if (angle < 0.0f) {
+    angle += 360.0f;
+  }
+  if (angle >= 360.0f) {
+    angle -= 360.0f;
+  }
+  return angle;
+}
+
+float shortestAngularDifference(float currentAngle, float targetAngle) {
+  float diff = normalizeAngle(targetAngle - currentAngle + 180.0f) - 180.0f;
+  // Keep exact 180° consistent as +180° (CW)
+  if (diff <= -179.99f) {
+    diff = 180.0f;
+  }
+  return diff;
+}
+
 bool repairSlotAnglesIfCorrupt() {
   bool invalid = false;
   bool allSame = true;
   for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
-    if (state.slotCenterDeg[i] >= 360U) invalid = true;
-    if (i > 0 && state.slotCenterDeg[i] != state.slotCenterDeg[0]) allSame = false;
+    if (!isfinite(state.slotCenterDeg[i]) || state.slotCenterDeg[i] < 0.0f || state.slotCenterDeg[i] >= 360.0f) {
+      invalid = true;
+    }
+    if (i > 0 && fabsf(state.slotCenterDeg[i] - state.slotCenterDeg[0]) > 0.01f) {
+      allSame = false;
+    }
   }
   if (!invalid && !allSame) return false;
   for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
-    state.slotCenterDeg[i] = static_cast<uint16_t>(i) * 45U;
+    state.slotCenterDeg[i] = static_cast<float>(i) * 45.0f;
   }
   Serial.println(F("[EEPROM] Repaired invalid slot angle table to 0,45,...315 degrees."));
   return true;
 }
 
-void saveState() {
+void syncWheelPosFromState() {
+  currentSlotIdx = state.lastSlotIdx % NUM_SLOTS;
+  previousSlotIdx = state.previousSlotIdx % NUM_SLOTS;
+  wheelPos.currentSlot = static_cast<uint8_t>(currentSlotIdx + 1U);
+  wheelPos.previousSlot = static_cast<uint8_t>(previousSlotIdx + 1U);
+  wheelPos.targetSlot = 0U;
+  wheelPos.currentAngle = normalizeAngle(state.slotCenterDeg[currentSlotIdx]);
+  wheelPos.targetAngle = wheelPos.currentAngle;
+  wheelPos.movementStartAngle = wheelPos.currentAngle;
+  wheelPos.signedMovementAngle = 0.0f;
+  wheelPos.movementStartedAt = 0UL;
+  wheelPos.plannedMovementDuration = 0UL;
+  wheelPos.movementInProgress = false;
+  if (state.positionConfidence >= POSITION_MANUALLY_CONFIRMED) {
+    wheelPos.confidence = POSITION_MANUALLY_CONFIRMED;
+  } else if (state.positionConfidence == POSITION_ESTIMATED) {
+    wheelPos.confidence = POSITION_ESTIMATED;
+  } else {
+    wheelPos.confidence = POSITION_UNKNOWN;
+  }
+}
+
+bool saveState() {
   state.magic = EEPROM_MAGIC;
+  state.storageVersion = EEPROM_STORAGE_VERSION;
   rebuildMaskFromSlots();
   state.checksum = computeChecksum(state);
   EEPROM.put(0, state);
-  EEPROM.commit();
+  bool ok = EEPROM.commit();
   yield();
+  if (!ok) {
+    Serial.println(F("[EEPROM] ERROR: commit failed!"));
+  }
+  return ok;
 }
 
 void initDefaultState() {
   DateTime seed = rtcHealthy ? currentRtcNow() : DateTime(2026, 12, 20, 0, 0, 0);
   memset(&state, 0, sizeof(state));
   state.magic = EEPROM_MAGIC;
+  state.storageVersion = EEPROM_STORAGE_VERSION;
   state.year = seed.year();
   state.month = seed.month();
   state.day = seed.day();
@@ -463,13 +635,18 @@ void initDefaultState() {
   state.gateClosedAngle = DEFAULT_GATE_CLOSED_ANGLE;
   state.gateOpenAngle = DEFAULT_GATE_OPEN_ANGLE;
   state.lastSlotIdx = 0;
+  state.previousSlotIdx = 0;
+  state.activeTargetSlotIdx = 0;
   state.moveInProgress = 0;
-  state.positionConfidence = 1U;
+  state.gateInProgress = 0;
+  state.positionConfidence = POSITION_ESTIMATED;
   state.lastCmdReqId[0] = '\0';
+  state.activeReqId[0] = '\0';
+  snprintf(state.lastResult, sizeof(state.lastResult), "READY");
   state.irEnabled = 0;     // Disabled until D6 IR sensor is wired (pure timed 45° mode)
   state.irActiveLow = 1;   // TCRT5000/FC-51 DO is LOW when marker detected (for future IR use)
   for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
-    state.slotCenterDeg[i] = static_cast<uint16_t>(i) * 45U;
+    state.slotCenterDeg[i] = static_cast<float>(i) * 45.0f;
   }
   state.syncedRevision = 0;
   state.syncedSlotsRevision = 0;
@@ -491,63 +668,125 @@ void initDefaultState() {
 
   rebuildMaskFromSlots();
   state.alarmCount = 0;
+  activeSlot = -1;
+  targetSlotIdx = 0;
+  dispenseState = DispenseState::IDLE;
+  syncWheelPosFromState();
   saveState();
+}
+
+void migrateFromV1(const PersistedStateV1& v1) {
+  memset(&state, 0, sizeof(state));
+  state.magic = EEPROM_MAGIC;
+  state.storageVersion = EEPROM_STORAGE_VERSION;
+  state.year = v1.year;
+  state.month = v1.month;
+  state.day = v1.day;
+  state.slotFilledMask = v1.slotFilledMask;
+  state.triggeredMask = v1.triggeredMask;
+  state.servoMsPerSlot = v1.servoMsPerSlot;
+  state.servoCwMsPerSlot = v1.servoCwMsPerSlot;
+  state.servoCcwMsPerSlot = v1.servoCcwMsPerSlot;
+  state.servoStopUs = v1.servoStopUs;
+  state.servoCwUs = v1.servoCwUs;
+  state.servoCcwUs = v1.servoCcwUs;
+  state.rotorStartupMs = v1.rotorStartupMs;
+  state.gateClosedAngle = v1.gateClosedAngle;
+  state.gateOpenAngle = v1.gateOpenAngle;
+  state.lastSlotIdx = v1.lastSlotIdx % NUM_SLOTS;
+  state.previousSlotIdx = state.lastSlotIdx;
+  state.activeTargetSlotIdx = state.lastSlotIdx;
+  state.moveInProgress = v1.moveInProgress;
+  state.gateInProgress = 0;
+  state.positionConfidence = (v1.positionConfidence <= 2U) ? v1.positionConfidence : POSITION_ESTIMATED;
+  state.rotorInvertDir = v1.rotorInvertDir;
+  state.irEnabled = v1.irEnabled;
+  state.irActiveLow = v1.irActiveLow;
+  for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
+    state.slotCenterDeg[i] = static_cast<float>(v1.slotCenterDeg[i] % 360U);
+  }
+  state.alarmCount = v1.alarmCount;
+  state.syncedRevision = v1.syncedRevision;
+  state.syncedSlotsRevision = v1.syncedSlotsRevision;
+  state.tzOffsetSec = v1.tzOffsetSec;
+  memcpy(state.apiKey, v1.apiKey, sizeof(state.apiKey));
+  memcpy(state.lastCmdReqId, v1.lastCmdReqId, sizeof(state.lastCmdReqId));
+  snprintf(state.lastResult, sizeof(state.lastResult), "MIGRATED_V2");
+  memcpy(state.slots, v1.slots, sizeof(state.slots));
+  memcpy(state.alarms, v1.alarms, sizeof(state.alarms));
+  saveState();
+  Serial.println(F("[EEPROM] Migrated v1 state to v2 (preserved API key, slots, alarms & calibration)."));
 }
 
 void loadState() {
   EEPROM.begin(EEPROM_SIZE);
   EEPROM.get(0, state);
-  if (isValidState(state)) {
+  bool loadedOk = isValidState(state);
+  if (!loadedOk) {
+    PersistedStateV1 v1{};
+    EEPROM.get(0, v1);
+    if (isValidStateV1(v1)) {
+      migrateFromV1(v1);
+      loadedOk = true;
+    }
+  }
+
+  if (loadedOk) {
     rebuildMaskFromSlots();
     bool repairedAngles = repairSlotAnglesIfCorrupt();
-    bool migratedCalibration = false;
-    // Migrate invalid/weak calibrations. The previous update stored 1360/1640
-    // which is too close to neutral for a loaded continuous servo and causes
-    // noise without rotation. Restore the known working torque calibration.
-    if (state.servoCwMsPerSlot < MIN_SAFE_MS_PER_SLOT || state.servoCwMsPerSlot > 1000U) { state.servoCwMsPerSlot = DEFAULT_360_MS_PER_SLOT; migratedCalibration = true; }
-    if (state.servoCcwMsPerSlot < MIN_SAFE_MS_PER_SLOT || state.servoCcwMsPerSlot > 1000U) { state.servoCcwMsPerSlot = DEFAULT_360_MS_PER_SLOT; migratedCalibration = true; }
-    if (state.servoMsPerSlot < MIN_SAFE_MS_PER_SLOT || state.servoMsPerSlot > 1000U) { state.servoMsPerSlot = DEFAULT_360_MS_PER_SLOT; migratedCalibration = true; }
-    const bool weakTorqueCalibration = state.servoCwUs >= 1250U && state.servoCwUs <= 1500U &&
-                                       state.servoCcwUs >= 1500U && state.servoCcwUs <= 1750U;
-    if (weakTorqueCalibration || state.servoCwUs < 1000U || state.servoCwUs > 1250U) {
-      state.servoCwUs = DEFAULT_360_CW_US;
-      migratedCalibration = true;
-    }
-    if (weakTorqueCalibration || state.servoCcwUs < 1750U || state.servoCcwUs > 2000U) {
-      state.servoCcwUs = DEFAULT_360_CCW_US;
-      migratedCalibration = true;
-    }
-    // The current 90°/0° gate defaults were reversed for the mechanism used
-    // by the previously working build. Migrate only that exact pair so custom
-    // user calibration is preserved.
-    if (state.gateClosedAngle == 90U && state.gateOpenAngle == 0U) {
-      state.gateClosedAngle = DEFAULT_GATE_CLOSED_ANGLE;
-      state.gateOpenAngle = DEFAULT_GATE_OPEN_ANGLE;
-      migratedCalibration = true;
-    }
-    if (repairedAngles || migratedCalibration) saveState();
-    currentSlotIdx = state.lastSlotIdx % NUM_SLOTS;
+    bool repairedCal = false;
+    if (state.servoCwMsPerSlot < 30U || state.servoCwMsPerSlot > 2000U) { state.servoCwMsPerSlot = state.servoMsPerSlot; repairedCal = true; }
+    if (state.servoCcwMsPerSlot < 30U || state.servoCcwMsPerSlot > 2000U) { state.servoCcwMsPerSlot = state.servoMsPerSlot; repairedCal = true; }
+    if (state.servoStopUs < 1400U || state.servoStopUs > 1600U) { state.servoStopUs = DEFAULT_360_STOP_US; repairedCal = true; }
+    if (state.servoCwUs < 1000U || state.servoCwUs > 1480U) { state.servoCwUs = DEFAULT_360_CW_US; repairedCal = true; }
+    if (state.servoCcwUs < 1520U || state.servoCcwUs > 2000U) { state.servoCcwUs = DEFAULT_360_CCW_US; repairedCal = true; }
+    if (state.rotorStartupMs > 150U) { state.rotorStartupMs = DEFAULT_360_STARTUP_MS; repairedCal = true; }
+    if (state.gateClosedAngle > 180U) { state.gateClosedAngle = DEFAULT_GATE_CLOSED_ANGLE; repairedCal = true; }
+    if (state.gateOpenAngle > 180U) { state.gateOpenAngle = DEFAULT_GATE_OPEN_ANGLE; repairedCal = true; }
+    if (repairedAngles || repairedCal) saveState();
+
     rotorInvertDir = (state.rotorInvertDir != 0);
     snprintf(lastManualCmdId, sizeof(lastManualCmdId), "%s", state.lastCmdReqId);
+
     if (state.moveInProgress != 0) {
       state.moveInProgress = 0;
-      state.positionConfidence = 0;
+      state.gateInProgress = 0;
+      state.positionConfidence = POSITION_UNKNOWN;
+      snprintf(state.lastResult, sizeof(state.lastResult), "POSITION_UNKNOWN");
       saveState();
-      Serial.println(F("[SAFETY] Power lost during wheel move — Position=UNKNOWN (run HOME or SETPOS <1..8>)"));
+      dispenseState = DispenseState::POSITION_UNKNOWN_STATE;
+      Serial.println(F("[BOOT] Interrupted movement detected"));
+      Serial.println(F("[POSITION] Position confidence=UNKNOWN"));
+      Serial.println(F("[SAFETY] Manual reconciliation required (run HOME or SETPOS <1..8>)"));
+    } else if (state.gateInProgress != 0) {
+      state.gateInProgress = 0;
+      snprintf(state.lastResult, sizeof(state.lastResult), "OUTCOME_UNKNOWN");
+      saveState();
+      dispenseState = DispenseState::OUTCOME_UNKNOWN;
+      Serial.println(F("[BOOT] Interrupted gate cycle detected — dispensing outcome unknown"));
+      Serial.println(F("[SAFETY] Do not auto-retry; verify pill & run CLEARFAULT or SETPOS <1..8>"));
+    } else {
+      dispenseState = (state.positionConfidence == POSITION_UNKNOWN)
+                          ? DispenseState::POSITION_UNKNOWN_STATE
+                          : DispenseState::IDLE;
     }
+
+    syncWheelPosFromState();
     Serial.print(F("[EEPROM] Loaded 8-slot state (mask=0x"));
     Serial.print(state.slotFilledMask, HEX);
     Serial.print(F(", loaded="));
     Serial.print(countFilledSlots());
     Serial.print(F("/8, slot="));
-    Serial.print(currentSlotIdx + 1);
+    Serial.print(wheelPos.currentSlot);
     Serial.print(F(", alarms="));
     Serial.print(state.alarmCount);
-    Serial.print(F(", tune="));
-    Serial.print(state.servoMsPerSlot);
-    Serial.println(F(" ms/slot)"));
+    Serial.print(F(", tuneCW="));
+    Serial.print(state.servoCwMsPerSlot);
+    Serial.print(F("/CCW="));
+    Serial.print(state.servoCcwMsPerSlot);
+    Serial.println(F(" ms/45°)"));
   } else {
-    Serial.println(F("[EEPROM] Initializing default 8-slot v3.0 state."));
+    Serial.println(F("[EEPROM] Initializing default 8-slot v3.15 state."));
     initDefaultState();
   }
 }
@@ -658,8 +897,10 @@ void initServos() {
   pinMode(PIN_SERVO_GATE, OUTPUT);
   digitalWrite(PIN_SERVO_GATE, LOW);
   activeSlot = -1;
-  servoState = SERVO_IDLE;
-  Serial.println(F("[SERVO] Ready & detached (D5=360° Wheel [Timed 45°], D7=180° Gate)."));
+  gateCommandedOpen = false;
+  rotorBrakeDetached = true;
+  dispenseState = DispenseState::IDLE;
+  Serial.println(F("[SERVO] Ready & detached (D5=360° Wheel [Calibrated Open-Loop], D7=180° Gate)."));
 }
 
 void parkGateClosedOnBoot() {
@@ -671,308 +912,507 @@ void parkGateClosedOnBoot() {
   }
   gateServo.detach();
   digitalWrite(PIN_SERVO_GATE, LOW);
+  gateCommandedOpen = false;
   Serial.print(F("[SERVO] Boot init: 180° Gate parked CLOSED at "));
   Serial.print(state.gateClosedAngle);
   Serial.print(F("° | 360° Wheel Slot "));
-  Serial.print(currentSlotNumber());
+  Serial.print(wheelPos.currentSlot);
   Serial.print(F("/8 ("));
-  Serial.print(state.slotCenterDeg[currentSlotIdx % NUM_SLOTS]);
+  Serial.print(wheelPos.currentAngle, 1);
   Serial.println(F("°)"));
 }
 
+void parkWheelStoppedSafe() {
+  rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+  rotorServo.writeMicroseconds(state.servoStopUs);
+  unsigned long startMs = millis();
+  while (millis() - startMs < ROTOR_BRAKE_MS) {
+    yield();
+  }
+  rotorServo.detach();
+  digitalWrite(PIN_SERVO_ROTATE, LOW);
+  rotorBrakeDetached = true;
+  wheelPos.movementInProgress = false;
+}
+
+bool elapsedMs(uint32_t now, uint32_t startedAt, uint32_t duration) {
+  return static_cast<uint32_t>(now - startedAt) >= duration;
+}
+
+bool isMechanicalActive() {
+  return dispenseState != DispenseState::IDLE &&
+         dispenseState != DispenseState::FAULT &&
+         dispenseState != DispenseState::POSITION_UNKNOWN_STATE &&
+         dispenseState != DispenseState::OUTCOME_UNKNOWN;
+}
+
 bool isDispenserBusy() {
-  return servoState != SERVO_IDLE;
+  return dispenseState != DispenseState::IDLE;
+}
+
+bool mechanicalNetworkWindowAvailable() {
+  return !isMechanicalActive();
 }
 
 uint8_t currentSlotNumber() {
-  if (activeSlot >= 0 && servoState == SERVO_ROTATING) {
-    return static_cast<uint8_t>(activeSlot + 1);
-  }
-  return static_cast<uint8_t>((currentSlotIdx % NUM_SLOTS) + 1);
+  // Always return the last completed estimated slot, never the in-flight target slot.
+  return (wheelPos.currentSlot >= 1U && wheelPos.currentSlot <= NUM_SLOTS)
+             ? wheelPos.currentSlot
+             : static_cast<uint8_t>((currentSlotIdx % NUM_SLOTS) + 1U);
 }
 
-bool startDispenseSlot(uint8_t slotIdx) {
-  if (slotIdx >= NUM_SLOTS || servoState != SERVO_IDLE) return false;
-  if (state.positionConfidence == 0U) {
-    Serial.println(F("[WHEEL] Alignment unavailable | [SAFETY] Wheel stopped | [SAFETY] Gate commanded closed | [CMD] Failed | Position reconciliation required"));
-    parkGateClosedOnBoot();
-    return false;
+const char* positionConfidenceString() {
+  switch (wheelPos.confidence) {
+    case POSITION_MANUALLY_CONFIRMED: return "MANUALLY_CONFIRMED";
+    case POSITION_ESTIMATED:          return "ESTIMATED";
+    default:                          return "UNKNOWN";
   }
+}
 
-  previousSlotIdx = currentSlotIdx;
-  targetSlotIdx = slotIdx;
-  activeSlot = static_cast<int8_t>(slotIdx);
-
-  // Always re-establish the safe closed gate state before rotating or opening.
-  // This also recovers from a previous manual GATE OPEN test or brown-out.
-  gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
-  gateServo.write(state.gateClosedAngle);
-  delay(GATE_CLOSE_SETTLE_MS);
-  gateServo.detach();
-  digitalWrite(PIN_SERVO_GATE, LOW);
-
-  // Use the shortest signed angular path. The wheel never makes a full
-  // revolution just to move one compartment (normally 45 degrees).
-  int16_t curDeg = static_cast<int16_t>(state.slotCenterDeg[currentSlotIdx] % 360U);
-  int16_t tgtDeg = static_cast<int16_t>(state.slotCenterDeg[slotIdx] % 360U);
-  int16_t diffDeg = tgtDeg - curDeg;
-  if (diffDeg > 180) diffDeg -= 360;
-  else if (diffDeg < -180) diffDeg += 360;
-
-  uint16_t absDeg = static_cast<uint16_t>((diffDeg >= 0) ? diffDeg : -diffDeg);
-  uint8_t stepsCount = static_cast<uint8_t>((absDeg + 44U) / 45U);
-  bool moveCw = rotorInvertDir ? (diffDeg < 0) : (diffDeg > 0);
-  lastMoveWasCw = moveCw;
-  uint16_t msPerSlot = moveCw ? state.servoCwMsPerSlot : state.servoCcwMsPerSlot;
-  if (msPerSlot < 30U || msPerSlot > 2000U) msPerSlot = state.servoMsPerSlot;
-  uint16_t startupMs = (state.rotorStartupMs <= 150U) ? state.rotorStartupMs : DEFAULT_360_STARTUP_MS;
-  unsigned long steadyMs = (static_cast<unsigned long>(absDeg) * static_cast<unsigned long>(msPerSlot) + 22UL) / 45UL;
-  rotationDurationMs = (stepsCount > 0U && absDeg > 0U) ? (static_cast<unsigned long>(startupMs) + steadyMs) : 0UL;
-#if ENABLE_IR_SLOT_SENSOR
-  if (state.irEnabled && stepsCount > 0) {
-    unsigned long irBudget = static_cast<unsigned long>(stepsCount) * 900UL;
-    if (irBudget > rotationDurationMs + 1000UL) rotationDurationMs = irBudget;
+const char* fsmStateString() {
+  switch (dispenseState) {
+    case DispenseState::IDLE:                   return "IDLE";
+    case DispenseState::VALIDATE_COMMAND:       return "VALIDATE_COMMAND";
+    case DispenseState::CLOSE_GATE_INITIAL:     return "CLOSE_GATE_INITIAL";
+    case DispenseState::WAIT_GATE_CLOSED:       return "WAIT_GATE_CLOSED";
+    case DispenseState::CHECK_POSITION:         return "CHECK_POSITION";
+    case DispenseState::CALCULATE_MOVEMENT:     return "CALCULATE_MOVEMENT";
+    case DispenseState::PERSIST_MOVEMENT_START: return "PERSIST_MOVEMENT_START";
+    case DispenseState::ROTOR_START:            return "ROTOR_START";
+    case DispenseState::ROTOR_RUNNING:          return "ROTOR_RUNNING";
+    case DispenseState::ROTOR_STOP:             return "ROTOR_STOP";
+    case DispenseState::ROTOR_SETTLING:         return "ROTOR_SETTLING";
+    case DispenseState::PERSIST_POSITION:       return "PERSIST_POSITION";
+    case DispenseState::GATE_OPENING:           return "GATE_OPENING";
+    case DispenseState::GATE_OPEN_HOLD:         return "GATE_OPEN_HOLD";
+    case DispenseState::GATE_CLOSING:           return "GATE_CLOSING";
+    case DispenseState::GATE_CLOSE_SETTLING:    return "GATE_CLOSE_SETTLING";
+    case DispenseState::COMPLETE:               return "COMPLETE";
+    case DispenseState::FAULT:                  return "FAULT";
+    case DispenseState::POSITION_UNKNOWN_STATE: return "POSITION_UNKNOWN";
+    case DispenseState::OUTCOME_UNKNOWN:        return "OUTCOME_UNKNOWN";
+    default:                                    return "UNKNOWN";
   }
-#endif
-  if (rotationDurationMs > MAX_SINGLE_MOVE_MS) rotationDurationMs = MAX_SINGLE_MOVE_MS;
-  servoStateMs = millis();
+}
 
-  if (absDeg > 0U && rotationDurationMs > 0UL) {
-#if ENABLE_IR_SLOT_SENSOR
-    targetIrPulses = state.irEnabled ? stepsCount : 0U;
-    irPulseCount = 0U;
-    irRetryCount = 0U;
-    irPrevDetected = readIrDetected();
-    irLeftStartMark = !irPrevDetected;
-    lastIrEdgeMs = servoStateMs;
-#else
-    targetIrPulses = 0U;
-#endif
-    totalMoveStartMs = servoStateMs;
-
-    state.moveInProgress = 1U;
-    saveState();
-    int pulseUs = moveCw ? static_cast<int>(state.servoCwUs) : static_cast<int>(state.servoCcwUs);
-    rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
-    rotorServo.writeMicroseconds(pulseUs);
-    servoState = SERVO_ROTATING;
-    Serial.print(F("[ROTOR-360] Slot "));
-    Serial.print(currentSlotIdx + 1);
-    Serial.print(F(" ("));
-    Serial.print(curDeg);
-    Serial.print(F("°) -> Slot "));
-    Serial.print(slotIdx + 1);
-    Serial.print(F(" ("));
-    Serial.print(tgtDeg);
-    Serial.print(F("°, "));
-    Serial.print(slotDisplayName(slotIdx));
-    Serial.print(F(") | "));
-    Serial.print(stepsCount);
-    Serial.print(stepsCount == 1U ? F(" step ") : F(" steps "));
-    Serial.print(moveCw ? F("CW ") : F("CCW "));
-    Serial.print(diffDeg >= 0 ? F("+") : F("-"));
-    Serial.print(absDeg);
-    Serial.print(F("° | "));
-#if ENABLE_IR_SLOT_SENSOR
-    if (state.irEnabled) {
-      Serial.print(F("IR target="));
-      Serial.print(targetIrPulses);
-      Serial.print(F(" mark(s), timeout="));
-      Serial.print(rotationDurationMs);
-      Serial.println(F(" ms"));
-    } else
-#endif
-    {
-      Serial.print(rotationDurationMs);
-      Serial.print(F(" ms ("));
-      Serial.print(startupMs);
-      Serial.print(F(" startup + "));
-      Serial.print(steadyMs);
-      Serial.print(F(" @ "));
-      Serial.print(msPerSlot);
-      Serial.println(F(" ms/45°)"));
-    }
+void transitionTo(DispenseState next) {
+  if (dispenseState != next) {
+    Serial.print(F("[FSM] "));
+    Serial.print(fsmStateString());
+    Serial.print(F(" -> "));
+    dispenseState = next;
+    fsmStateEnteredAt = millis();
+    Serial.println(fsmStateString());
   } else {
-    // Already aligned on target slot: open 180° gate immediately (zero rotor settle wait)
-    gateShakeDone = false;
-    gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
-    gateServo.write(state.gateOpenAngle);
-    servoState = SERVO_GATE_OPEN;
-    servoStateMs = millis();
-    state.lastSlotIdx = currentSlotIdx;
-    saveState();
-    forceCloudSync = true;
-    Serial.print(F("[ROTOR-360] Already aligned on Slot "));
-    Serial.print(slotIdx + 1);
-    Serial.print(F(" -> [GATE-180] Opened immediately ("));
-    Serial.print(state.gateOpenAngle);
-    Serial.println(F("°)"));
+    fsmStateEnteredAt = millis();
   }
+}
+
+bool isRotorCalibrationValid(RotorCalibration& cal) {
+  cal.neutralPulseUs = state.servoStopUs;
+  cal.clockwisePulseUs = state.servoCwUs;
+  cal.anticlockwisePulseUs = state.servoCcwUs;
+  cal.clockwiseMsPer45 = static_cast<float>(
+      (state.servoCwMsPerSlot >= 30U && state.servoCwMsPerSlot <= 2000U)
+          ? state.servoCwMsPerSlot
+          : state.servoMsPerSlot);
+  cal.anticlockwiseMsPer45 = static_cast<float>(
+      (state.servoCcwMsPerSlot >= 30U && state.servoCcwMsPerSlot <= 2000U)
+          ? state.servoCcwMsPerSlot
+          : state.servoMsPerSlot);
+  uint16_t startup = (state.rotorStartupMs <= 150U) ? state.rotorStartupMs : DEFAULT_360_STARTUP_MS;
+  cal.clockwiseStartupMs = startup;
+  cal.anticlockwiseStartupMs = startup;
+  cal.stopSettleMs = static_cast<uint16_t>(ROTOR_SETTLE_MS);
+
+  return cal.neutralPulseUs >= 1400U && cal.neutralPulseUs <= 1600U &&
+         cal.clockwisePulseUs >= 1000U && cal.clockwisePulseUs <= 1480U &&
+         cal.anticlockwisePulseUs >= 1520U && cal.anticlockwisePulseUs <= 2000U &&
+         cal.clockwiseMsPer45 >= 30.0f && cal.clockwiseMsPer45 <= 2000.0f &&
+         cal.anticlockwiseMsPer45 >= 30.0f && cal.anticlockwiseMsPer45 <= 2000.0f;
+}
+
+bool planShortestMove(uint8_t targetIdx, float& outSignedDeg, bool& outMoveCw, uint32_t& outDurationMs) {
+  if (targetIdx >= NUM_SLOTS) return false;
+  RotorCalibration cal{};
+  if (!isRotorCalibrationValid(cal)) return false;
+
+  float curAngle = normalizeAngle(wheelPos.currentAngle);
+  float tgtAngle = normalizeAngle(state.slotCenterDeg[targetIdx]);
+  float signedDeg = shortestAngularDifference(curAngle, tgtAngle);
+  float absDeg = fabsf(signedDeg);
+
+  outSignedDeg = signedDeg;
+  if (absDeg < 0.5f) {
+    outMoveCw = lastMoveWasCw;
+    outDurationMs = 0UL;
+    return true;
+  }
+
+  bool moveCw = rotorInvertDir ? (signedDeg < 0.0f) : (signedDeg > 0.0f);
+  float msPer45 = moveCw ? cal.clockwiseMsPer45 : cal.anticlockwiseMsPer45;
+  uint16_t startupMs = moveCw ? cal.clockwiseStartupMs : cal.anticlockwiseStartupMs;
+  long steadyMs = lroundf((absDeg / 45.0f) * msPer45);
+  if (steadyMs <= 0L) return false;
+
+  uint32_t totalMs = static_cast<uint32_t>(steadyMs) + static_cast<uint32_t>(startupMs);
+  if (totalMs == 0UL || totalMs > MAX_SINGLE_MOVE_MS) {
+    if (totalMs > MAX_SINGLE_MOVE_MS) totalMs = MAX_SINGLE_MOVE_MS;
+    else return false;
+  }
+
+  outMoveCw = moveCw;
+  outDurationMs = totalMs;
   return true;
 }
 
-void updateServos() {
-  if (servoState == SERVO_IDLE || servoState == SERVO_DONE) return;
-  unsigned long nowMs = millis();
+void enterSafeFault(DispenseState faultState, const char* resultLabel, const char* manualAck) {
+  if (rotorServo.attached()) {
+    rotorServo.writeMicroseconds(state.servoStopUs);
+    rotorServo.detach();
+  }
+  digitalWrite(PIN_SERVO_ROTATE, LOW);
+  rotorBrakeDetached = true;
+  wheelPos.movementInProgress = false;
 
-  switch (servoState) {
-    case SERVO_ROTATING: {
-#if ENABLE_IR_SLOT_SENSOR
-      bool irHitTarget = false;
-      if (state.irEnabled && targetIrPulses > 0U) {
-        bool curDet = readIrDetected();
-        if (!irLeftStartMark) {
-          if (!curDet && (nowMs - servoStateMs >= 40UL)) {
-            irLeftStartMark = true;
-          }
-        } else if (curDet && !irPrevDetected && (nowMs - lastIrEdgeMs >= IR_DEBOUNCE_MS)) {
-          lastIrEdgeMs = nowMs;
-          ++irPulseCount;
-          Serial.print(F("[IR] Marker "));
-          Serial.print(irPulseCount);
-          Serial.print('/');
-          Serial.println(targetIrPulses);
-          if (irPulseCount >= targetIrPulses) {
-            irHitTarget = true;
-          }
-        }
-        irPrevDetected = curDet;
-      }
+  if (gateCommandedOpen || gateServo.attached()) {
+    gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+    gateServo.write(state.gateClosedAngle);
+    unsigned long s = millis();
+    while (millis() - s < 250UL) yield();
+    gateServo.detach();
+  }
+  digitalWrite(PIN_SERVO_GATE, LOW);
+  gateCommandedOpen = false;
 
-      bool timedOut = (nowMs - servoStateMs >= rotationDurationMs) || (nowMs - totalMoveStartMs >= MAX_SINGLE_MOVE_MS);
-      if (irHitTarget) {
-        rotorServo.writeMicroseconds(state.servoStopUs);
-        currentSlotIdx = static_cast<uint8_t>(activeSlot);
-        servoState = SERVO_ROTOR_BRAKE;
-        servoStateMs = nowMs;
-      } else if (timedOut) {
-        if (state.irEnabled && targetIrPulses > 0U && irPulseCount < targetIrPulses &&
-            irRetryCount < 2U && (nowMs - totalMoveStartMs < MAX_SINGLE_MOVE_MS)) {
-          // Marker was not reached: return toward the previously aligned
-          // compartment, then retry the same precise target move.
-          ++irRetryCount;
-          int nudgePulse = lastMoveWasCw ? static_cast<int>(state.servoCcwUs) : static_cast<int>(state.servoCwUs);
-          rotorServo.writeMicroseconds(nudgePulse);
-          recoveryBackMs = rotationDurationMs;
-          recoveryForwardMs = rotationDurationMs;
-          recoveringBackToPrevious = true;
-          servoState = SERVO_ROTOR_UNJAM;
-          servoStateMs = nowMs;
-          Serial.print(F("[IR] Jam/slow recovery: backing to Slot "));
-          Serial.print(previousSlotIdx + 1U);
-          Serial.print(F(" before retry #"));
-          Serial.println(irRetryCount);
-        } else {
-          if (state.irEnabled && targetIrPulses > 0U) {
-            Serial.println(F("[IR] Timeout fallback reached — stopping wheel."));
-          }
-          rotorServo.writeMicroseconds(state.servoStopUs);
-          currentSlotIdx = static_cast<uint8_t>(activeSlot);
-          servoState = SERVO_ROTOR_BRAKE;
-          servoStateMs = nowMs;
-        }
+  activeSlot = -1;
+  state.moveInProgress = 0U;
+  state.gateInProgress = 0U;
+  if (faultState == DispenseState::POSITION_UNKNOWN_STATE) {
+    wheelPos.confidence = POSITION_UNKNOWN;
+    state.positionConfidence = POSITION_UNKNOWN;
+  }
+  snprintf(state.lastResult, sizeof(state.lastResult), "%s", resultLabel ? resultLabel : "FAULT");
+  saveState();
+
+  if (activeJob.isManualCmd && manualAck && manualAck[0] != '\0') {
+    snprintf(pendingManualAckStatus, sizeof(pendingManualAckStatus), "%s", manualAck);
+    hasPendingManualAck = true;
+  }
+  forceCloudSync = true;
+  transitionTo(faultState);
+}
+
+void handleSlotCompleted(uint8_t slotIdx);
+SlotJob popSlotJob();
+
+void updateDispenseFSM() {
+  const uint32_t now = millis();
+
+  switch (dispenseState) {
+    case DispenseState::IDLE:
+      if (jobCount > 0) {
+        activeJob = popSlotJob();
+        cmdReceivedMs = now;
+        Serial.print(F("[CMD] Received request | Target=S"));
+        Serial.print(activeJob.slotIdx + 1U);
+        Serial.print(F(" | Source="));
+        Serial.println(activeJob.source);
+        transitionTo(DispenseState::VALIDATE_COMMAND);
       }
-#else
-      // Pure timed 45° rotation (IR sensor reserved for future ENABLE_IR_SLOT_SENSOR=1)
-      if ((nowMs - servoStateMs >= rotationDurationMs) || (nowMs - totalMoveStartMs >= MAX_SINGLE_MOVE_MS)) {
-        rotorServo.writeMicroseconds(state.servoStopUs);
-        currentSlotIdx = static_cast<uint8_t>(activeSlot);
-        servoState = SERVO_ROTOR_BRAKE;
-        servoStateMs = nowMs;
+      break;
+
+    case DispenseState::VALIDATE_COMMAND: {
+      if (activeJob.slotIdx >= NUM_SLOTS) {
+        Serial.println(F("[CMD] Rejected: invalid target slot."));
+        enterSafeFault(DispenseState::FAULT, "REJECTED_BAD_SLOT", "rejected");
+        break;
       }
-#endif
+      RotorCalibration cal{};
+      if (!isRotorCalibrationValid(cal)) {
+        Serial.println(F("[CMD] Rejected: invalid rotor calibration."));
+        enterSafeFault(DispenseState::FAULT, "FAULT_BAD_CALIBRATION", "failed");
+        break;
+      }
+      if (wheelPos.confidence == POSITION_UNKNOWN) {
+        Serial.println(F("[SAFETY] Position UNKNOWN — manual reconciliation required (HOME or SETPOS <1..8>)."));
+        enterSafeFault(DispenseState::POSITION_UNKNOWN_STATE, "POSITION_UNKNOWN", "position_unknown");
+        break;
+      }
+      Serial.println(F("[CMD] Accepted"));
+      transitionTo(DispenseState::CLOSE_GATE_INITIAL);
       break;
     }
 
-#if ENABLE_IR_SLOT_SENSOR
-    case SERVO_ROTOR_UNJAM:
-      if (recoveringBackToPrevious && nowMs - servoStateMs >= recoveryBackMs) {
-        recoveringBackToPrevious = false;
-        int resumePulse = lastMoveWasCw ? static_cast<int>(state.servoCwUs) : static_cast<int>(state.servoCcwUs);
-        rotorServo.writeMicroseconds(resumePulse);
-        irPrevDetected = readIrDetected();
-        irLeftStartMark = !irPrevDetected;
-        rotationDurationMs = recoveryForwardMs;
-        totalMoveStartMs = nowMs;
-        servoState = SERVO_ROTATING;
-        servoStateMs = nowMs;
-        Serial.println(F("[IR] Back at previous position; retrying target angle."));
-      }
-      break;
-#endif
-
-    case SERVO_ROTOR_BRAKE:
-      if (nowMs - servoStateMs >= ROTOR_BRAKE_MS) {
-        rotorServo.detach();
-        digitalWrite(PIN_SERVO_ROTATE, LOW);
-        if (state.lastSlotIdx != static_cast<uint8_t>(currentSlotIdx % NUM_SLOTS)) {
-          state.lastSlotIdx = static_cast<uint8_t>(currentSlotIdx % NUM_SLOTS);
-          saveState();
-        }
-        state.moveInProgress = 0U;
-        state.positionConfidence = state.irEnabled ? 2U : 1U;
-        state.lastSlotIdx = static_cast<uint8_t>(currentSlotIdx % NUM_SLOTS);
-        saveState();
-        servoState = SERVO_ROTOR_SETTLE;
-        servoStateMs = nowMs;
-      }
+    case DispenseState::CLOSE_GATE_INITIAL:
+      gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      gateServo.write(state.gateClosedAngle);
+      gateCommandedOpen = false;
+      Serial.print(F("[GATE] Commanded closed | Angle="));
+      Serial.println(state.gateClosedAngle);
+      transitionTo(DispenseState::WAIT_GATE_CLOSED);
       break;
 
-    case SERVO_ROTOR_SETTLE:
-      if (nowMs - servoStateMs >= ROTOR_SETTLE_MS) {
-        gateShakeDone = false;
-        gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
-        gateServo.write(state.gateOpenAngle);
-        servoState = SERVO_GATE_OPEN;
-        servoStateMs = nowMs;
-        Serial.print(F("[GATE-180] Opened gate ("));
-        Serial.print(state.gateOpenAngle);
-        Serial.print(F("°) for Slot "));
-        Serial.println(activeSlot + 1);
-      }
-      break;
-
-    case SERVO_GATE_OPEN: {
-      unsigned long elapsed = nowMs - servoStateMs;
-      if (!gateShakeDone && elapsed >= GATE_SHAKE_AT_MS) {
-        gateShakeDone = true;
-        // Gentle anti-jam wiggle on 180° gate to dislodge any stuck pill without moving 360° wheel
-        int shakeAngle = (state.gateOpenAngle <= 155) ? (state.gateOpenAngle + 20) : (state.gateOpenAngle - 20);
-        gateServo.write(shakeAngle);
-      } else if (gateShakeDone && elapsed >= GATE_SHAKE_AT_MS + 110UL && elapsed < GATE_OPEN_HOLD_MS) {
-        gateServo.write(state.gateOpenAngle);
-      } else if (elapsed >= GATE_OPEN_HOLD_MS) {
-        gateServo.write(state.gateClosedAngle);
-        servoState = SERVO_GATE_CLOSING;
-        servoStateMs = nowMs;
-      }
-      break;
-    }
-
-    case SERVO_GATE_CLOSING:
-      if (nowMs - servoStateMs >= GATE_CLOSE_SETTLE_MS) {
+    case DispenseState::WAIT_GATE_CLOSED:
+      if (elapsedMs(now, fsmStateEnteredAt, GATE_CLOSE_SETTLE_MS)) {
         gateServo.detach();
         digitalWrite(PIN_SERVO_GATE, LOW);
-        servoState = SERVO_DONE;
-        Serial.print(F("[GATE-180] Closed gate ("));
-        Serial.print(state.gateClosedAngle);
-        Serial.print(F("°) for Slot "));
-        Serial.println(activeSlot + 1);
+        transitionTo(DispenseState::CHECK_POSITION);
       }
       break;
 
-    default:
+    case DispenseState::CHECK_POSITION:
+      if (wheelPos.confidence == POSITION_UNKNOWN || wheelPos.currentSlot < 1U || wheelPos.currentSlot > NUM_SLOTS) {
+        enterSafeFault(DispenseState::POSITION_UNKNOWN_STATE, "POSITION_UNKNOWN", "position_unknown");
+        break;
+      }
+      Serial.print(F("[POSITION] Current=S"));
+      Serial.print(wheelPos.currentSlot);
+      Serial.print(F(" | Angle="));
+      Serial.println(wheelPos.currentAngle, 1);
+      Serial.print(F("[POSITION] Target=S"));
+      Serial.print(activeJob.slotIdx + 1U);
+      Serial.print(F(" | Angle="));
+      Serial.println(normalizeAngle(state.slotCenterDeg[activeJob.slotIdx]), 1);
+      Serial.print(F("[POSITION] Confidence="));
+      Serial.println(positionConfidenceString());
+      transitionTo(DispenseState::CALCULATE_MOVEMENT);
+      break;
+
+    case DispenseState::CALCULATE_MOVEMENT: {
+      float signedDeg = 0.0f;
+      bool moveCw = true;
+      uint32_t durMs = 0UL;
+      if (!planShortestMove(activeJob.slotIdx, signedDeg, moveCw, durMs)) {
+        Serial.println(F("[PLAN] Failed to plan valid movement."));
+        enterSafeFault(DispenseState::FAULT, "FAULT_PLANNER", "failed");
+        break;
+      }
+
+      activeSlot = static_cast<int8_t>(activeJob.slotIdx);
+      targetSlotIdx = activeJob.slotIdx;
+      wheelPos.targetSlot = static_cast<uint8_t>(activeJob.slotIdx + 1U);
+      wheelPos.movementStartAngle = wheelPos.currentAngle;
+      wheelPos.targetAngle = normalizeAngle(state.slotCenterDeg[activeJob.slotIdx]);
+      wheelPos.signedMovementAngle = signedDeg;
+      wheelPos.plannedMovementDuration = durMs;
+      lastMoveWasCw = moveCw;
+      rotationDurationMs = durMs;
+
+      if (durMs == 0UL || fabsf(signedDeg) < 0.5f) {
+        Serial.print(F("[PLAN] No wheel movement required (Current=S"));
+        Serial.print(wheelPos.currentSlot);
+        Serial.print(F(" == Target=S"));
+        Serial.print(wheelPos.targetSlot);
+        Serial.println(F(")"));
+        rotorBrakeDetached = true;
+        transitionTo(DispenseState::GATE_OPENING);
+      } else {
+        Serial.print(F("[PLAN] Delta="));
+        Serial.print(signedDeg, 1);
+        Serial.println(F("°"));
+        Serial.print(F("[PLAN] Direction="));
+        Serial.println(moveCw ? F("CW") : F("CCW"));
+        Serial.print(F("[PLAN] Duration="));
+        Serial.print(durMs);
+        Serial.println(F("ms"));
+        transitionTo(DispenseState::PERSIST_MOVEMENT_START);
+      }
+      break;
+    }
+
+    case DispenseState::PERSIST_MOVEMENT_START:
+      state.activeTargetSlotIdx = activeJob.slotIdx;
+      state.moveInProgress = 1U;
+      snprintf(state.activeReqId, sizeof(state.activeReqId), "%s", activeJob.requestId);
+      wheelPos.movementInProgress = true;
+      if (!saveState()) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_EEPROM_START", "failed");
+        break;
+      }
+      Serial.println(F("[EEPROM] Movement-start state saved"));
+      transitionTo(DispenseState::ROTOR_START);
+      break;
+
+    case DispenseState::ROTOR_START: {
+      if (gateCommandedOpen) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_GATE_INTERLOCK", "failed");
+        break;
+      }
+      int pulseUs = lastMoveWasCw ? static_cast<int>(state.servoCwUs) : static_cast<int>(state.servoCcwUs);
+      rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      rotorServo.writeMicroseconds(state.servoStopUs);
+      rotorServo.writeMicroseconds(pulseUs);
+      rotorBrakeDetached = false;
+      wheelPos.movementStartedAt = millis();
+      servoStateMs = wheelPos.movementStartedAt;
+      totalMoveStartMs = wheelPos.movementStartedAt;
+      Serial.print(F("[ROTOR] Starting "));
+      Serial.print(lastMoveWasCw ? F("CW") : F("CCW"));
+      Serial.println(F(" movement"));
+      Serial.print(F("[ROTOR] PWM="));
+      Serial.print(pulseUs);
+      Serial.println(F("us"));
+      Serial.print(F("[ROTOR] Planned runtime="));
+      Serial.print(wheelPos.plannedMovementDuration);
+      Serial.println(F("ms"));
+      transitionTo(DispenseState::ROTOR_RUNNING);
+      break;
+    }
+
+    case DispenseState::ROTOR_RUNNING:
+      if (gateCommandedOpen) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_GATE_INTERLOCK", "failed");
+        break;
+      }
+      if (elapsedMs(now, wheelPos.movementStartedAt, wheelPos.plannedMovementDuration) ||
+          elapsedMs(now, wheelPos.movementStartedAt, MAX_SINGLE_MOVE_MS)) {
+        lastActualRotorMs = static_cast<uint32_t>(now - wheelPos.movementStartedAt);
+        lastStopDelayMs = (lastActualRotorMs > wheelPos.plannedMovementDuration)
+                              ? (lastActualRotorMs - wheelPos.plannedMovementDuration)
+                              : 0UL;
+        transitionTo(DispenseState::ROTOR_STOP);
+      }
+      break;
+
+    case DispenseState::ROTOR_STOP:
+      rotorServo.writeMicroseconds(state.servoStopUs);
+      Serial.print(F("[ROTOR] Neutral stop commanded (actual="));
+      Serial.print(lastActualRotorMs);
+      Serial.print(F("ms, jitter="));
+      Serial.print(lastStopDelayMs);
+      Serial.println(F("ms)"));
+      transitionTo(DispenseState::ROTOR_SETTLING);
+      break;
+
+    case DispenseState::ROTOR_SETTLING:
+      if (!rotorBrakeDetached && elapsedMs(now, fsmStateEnteredAt, ROTOR_BRAKE_MS)) {
+        rotorServo.detach();
+        digitalWrite(PIN_SERVO_ROTATE, LOW);
+        rotorBrakeDetached = true;
+      }
+      if (elapsedMs(now, fsmStateEnteredAt, ROTOR_BRAKE_MS + ROTOR_SETTLE_MS)) {
+        if (lastStopDelayMs > 600UL) {
+          Serial.println(F("[SAFETY] Excessive rotor stop delay — position uncertain!"));
+          enterSafeFault(DispenseState::POSITION_UNKNOWN_STATE, "POSITION_UNKNOWN_OVERRUN", "position_unknown");
+          break;
+        }
+        Serial.println(F("[ROTOR] Mechanical settling completed"));
+        transitionTo(DispenseState::PERSIST_POSITION);
+      }
+      break;
+
+    case DispenseState::PERSIST_POSITION:
+      wheelPos.previousSlot = wheelPos.currentSlot;
+      wheelPos.currentSlot = wheelPos.targetSlot;
+      wheelPos.currentAngle = wheelPos.targetAngle;
+      wheelPos.confidence = POSITION_ESTIMATED;
+      wheelPos.movementInProgress = false;
+
+      previousSlotIdx = currentSlotIdx;
+      currentSlotIdx = activeJob.slotIdx;
+      state.previousSlotIdx = previousSlotIdx;
+      state.lastSlotIdx = currentSlotIdx;
+      state.moveInProgress = 0U;
+      state.positionConfidence = POSITION_ESTIMATED;
+      if (!saveState()) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_EEPROM_POS", "failed");
+        break;
+      }
+      Serial.print(F("[POSITION] Previous=S"));
+      Serial.println(wheelPos.previousSlot);
+      Serial.print(F("[POSITION] CurrentEstimated=S"));
+      Serial.println(wheelPos.currentSlot);
+      Serial.print(F("[POSITION] EstimatedAngle="));
+      Serial.println(wheelPos.currentAngle, 1);
+      Serial.println(F("[EEPROM] Estimated position saved"));
+      transitionTo(DispenseState::GATE_OPENING);
+      break;
+
+    case DispenseState::GATE_OPENING:
+      if (wheelPos.movementInProgress || wheelPos.confidence == POSITION_UNKNOWN ||
+          rotorServo.attached() || !rotorBrakeDetached) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_GATE_PRECONDITION", "failed");
+        break;
+      }
+      state.gateInProgress = 1U;
+      if (!saveState()) {
+        enterSafeFault(DispenseState::FAULT, "FAULT_EEPROM_GATE", "failed");
+        break;
+      }
+      gateShakeDone = false;
+      gateCommandedOpen = true;
+      gateCycleStartMs = now;
+      gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+      gateServo.write(state.gateOpenAngle);
+      Serial.print(F("[GATE] Opening | Angle="));
+      Serial.println(state.gateOpenAngle);
+      transitionTo(DispenseState::GATE_OPEN_HOLD);
+      break;
+
+    case DispenseState::GATE_OPEN_HOLD: {
+      uint32_t heldMs = static_cast<uint32_t>(now - fsmStateEnteredAt);
+      if (!gateShakeDone && heldMs >= GATE_SHAKE_AT_MS) {
+        gateShakeDone = true;
+        int shakeAngle = (state.gateOpenAngle <= 155) ? (state.gateOpenAngle + 20) : (state.gateOpenAngle - 20);
+        gateServo.write(shakeAngle);
+      } else if (gateShakeDone && heldMs >= (GATE_SHAKE_AT_MS + 110UL) && heldMs < GATE_OPEN_HOLD_MS) {
+        gateServo.write(state.gateOpenAngle);
+      } else if (heldMs >= GATE_OPEN_HOLD_MS) {
+        gateServo.write(state.gateClosedAngle);
+        gateCommandedOpen = false;
+        Serial.print(F("[GATE] Closing | Angle="));
+        Serial.println(state.gateClosedAngle);
+        transitionTo(DispenseState::GATE_CLOSING);
+      }
+      break;
+    }
+
+    case DispenseState::GATE_CLOSING:
+      transitionTo(DispenseState::GATE_CLOSE_SETTLING);
+      break;
+
+    case DispenseState::GATE_CLOSE_SETTLING:
+      if (elapsedMs(now, fsmStateEnteredAt, GATE_CLOSE_SETTLE_MS)) {
+        gateServo.detach();
+        digitalWrite(PIN_SERVO_GATE, LOW);
+        state.gateInProgress = 0U;
+        transitionTo(DispenseState::COMPLETE);
+      }
+      break;
+
+    case DispenseState::COMPLETE: {
+      uint8_t finishedSlot = activeJob.slotIdx;
+      activeSlot = -1;
+      snprintf(state.lastResult, sizeof(state.lastResult), "MECHANICAL_CYCLE_COMPLETED");
+      handleSlotCompleted(finishedSlot);
+      if (activeJob.isManualCmd) {
+        snprintf(pendingManualAckStatus, sizeof(pendingManualAckStatus), "completed");
+        hasPendingManualAck = true;
+      }
+      Serial.print(F("[CMD] Mechanical cycle completed (gateMs="));
+      Serial.print(static_cast<uint32_t>(now - gateCycleStartMs));
+      Serial.println(F("ms)"));
+      forceCloudSync = true;
+      transitionTo(DispenseState::IDLE);
+      break;
+    }
+
+    case DispenseState::FAULT:
+    case DispenseState::POSITION_UNKNOWN_STATE:
+    case DispenseState::OUTCOME_UNKNOWN:
       break;
   }
 }
 
 void moveGateManual(bool openGate) {
-  if (isDispenserBusy()) {
+  if (isMechanicalActive()) {
     Serial.println(F("[GATE-180] Busy — wait for active dispense cycle."));
     return;
   }
   gateServo.attach(PIN_SERVO_GATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
   gateServo.write(openGate ? state.gateOpenAngle : state.gateClosedAngle);
+  gateCommandedOpen = openGate;
   delay(450);
   gateServo.detach();
   digitalWrite(PIN_SERVO_GATE, LOW);
@@ -980,12 +1420,14 @@ void moveGateManual(bool openGate) {
 }
 
 void jogRotorMs(int32_t signedMs) {
-  if (isDispenserBusy() || signedMs == 0) return;
+  if (isMechanicalActive() || signedMs == 0) return;
+  parkGateClosedOnBoot();
   int pulseUs = (signedMs > 0) ? static_cast<int>(state.servoCwUs) : static_cast<int>(state.servoCcwUs);
   uint32_t dur = static_cast<uint32_t>((signedMs > 0) ? signedMs : -signedMs);
   if (dur > 3000U) dur = 3000U;
 
   rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+  rotorServo.writeMicroseconds(state.servoStopUs);
   rotorServo.writeMicroseconds(pulseUs);
   unsigned long startMs = millis();
   while (millis() - startMs < dur) {
@@ -997,42 +1439,52 @@ void jogRotorMs(int32_t signedMs) {
   rotorServo.detach();
   digitalWrite(PIN_SERVO_ROTATE, LOW);
 
+  wheelPos.confidence = POSITION_UNKNOWN;
+  state.positionConfidence = POSITION_UNKNOWN;
+  snprintf(state.lastResult, sizeof(state.lastResult), "JOG_POSITION_UNKNOWN");
+  saveState();
+  dispenseState = DispenseState::POSITION_UNKNOWN_STATE;
+  forceCloudSync = true;
+
   Serial.print(F("[ROTOR-360] Jogged "));
   Serial.print(signedMs);
-  Serial.println(F(" ms."));
+  Serial.println(F(" ms. Position=UNKNOWN (run HOME or SETPOS <1..8> after alignment)."));
 }
 
 void moveRotorToSlotTest(uint8_t slotIdx) {
   if (isDispenserBusy() || slotIdx >= NUM_SLOTS) {
-    Serial.println(F("[ROTOR-360] Busy or invalid slot (1..8)."));
+    Serial.println(F("[ROTOR-360] Busy/faulted or invalid slot (1..8)."));
     return;
   }
-  int16_t curDeg = static_cast<int16_t>(state.slotCenterDeg[currentSlotIdx] % 360U);
-  int16_t tgtDeg = static_cast<int16_t>(state.slotCenterDeg[slotIdx] % 360U);
-  int16_t diffDeg = tgtDeg - curDeg;
-  if (diffDeg > 180) diffDeg -= 360;
-  else if (diffDeg < -180) diffDeg += 360;
+  if (wheelPos.confidence == POSITION_UNKNOWN) {
+    Serial.println(F("[ROTOR-360] Position UNKNOWN — run HOME or SETPOS <1..8> first."));
+    return;
+  }
 
-  uint16_t absDeg = static_cast<uint16_t>((diffDeg >= 0) ? diffDeg : -diffDeg);
-  if (absDeg == 0U) {
+  float signedDeg = 0.0f;
+  bool moveCw = true;
+  uint32_t durMs = 0UL;
+  if (!planShortestMove(slotIdx, signedDeg, moveCw, durMs)) {
+    Serial.println(F("[GOTO] Invalid calibration or target."));
+    return;
+  }
+  if (durMs == 0UL || fabsf(signedDeg) < 0.5f) {
     Serial.print(F("[GOTO] Already at Slot "));
     Serial.print(slotIdx + 1);
     Serial.print(F("/8 ("));
-    Serial.print(tgtDeg);
+    Serial.print(wheelPos.currentAngle, 1);
     Serial.println(F("°)."));
     return;
   }
 
-  bool moveCw = rotorInvertDir ? (diffDeg < 0) : (diffDeg > 0);
-  uint16_t msPerSlot = moveCw ? state.servoCwMsPerSlot : state.servoCcwMsPerSlot;
-  if (msPerSlot < 30U || msPerSlot > 2000U) msPerSlot = state.servoMsPerSlot;
-  uint16_t startupMs = (state.rotorStartupMs <= 150U) ? state.rotorStartupMs : DEFAULT_360_STARTUP_MS;
-  unsigned long steadyMs = (static_cast<unsigned long>(absDeg) * static_cast<unsigned long>(msPerSlot) + 22UL) / 45UL;
-  unsigned long durMs = static_cast<unsigned long>(startupMs) + steadyMs;
-  if (durMs > MAX_SINGLE_MOVE_MS) durMs = MAX_SINGLE_MOVE_MS;
+  parkGateClosedOnBoot();
+  state.moveInProgress = 1U;
+  state.activeTargetSlotIdx = slotIdx;
+  saveState();
 
   int pulseUs = moveCw ? static_cast<int>(state.servoCwUs) : static_cast<int>(state.servoCcwUs);
   rotorServo.attach(PIN_SERVO_ROTATE, SERVO_MIN_PULSE_US, SERVO_MAX_PULSE_US);
+  rotorServo.writeMicroseconds(state.servoStopUs);
   rotorServo.writeMicroseconds(pulseUs);
   unsigned long startMs = millis();
   while (millis() - startMs < durMs) {
@@ -1044,51 +1496,58 @@ void moveRotorToSlotTest(uint8_t slotIdx) {
   rotorServo.detach();
   digitalWrite(PIN_SERVO_ROTATE, LOW);
 
-  uint8_t prevSlot = currentSlotIdx;
+  wheelPos.previousSlot = wheelPos.currentSlot;
+  wheelPos.currentSlot = static_cast<uint8_t>(slotIdx + 1U);
+  wheelPos.currentAngle = normalizeAngle(state.slotCenterDeg[slotIdx]);
+  wheelPos.confidence = POSITION_ESTIMATED;
+  previousSlotIdx = currentSlotIdx;
   currentSlotIdx = slotIdx;
+  state.previousSlotIdx = previousSlotIdx;
   state.lastSlotIdx = slotIdx;
+  state.moveInProgress = 0U;
+  state.positionConfidence = POSITION_ESTIMATED;
   saveState();
   forceCloudSync = true;
 
   Serial.print(F("[GOTO] Slot "));
-  Serial.print(prevSlot + 1);
+  Serial.print(wheelPos.previousSlot);
+  Serial.print(F(" -> Slot "));
+  Serial.print(wheelPos.currentSlot);
   Serial.print(F(" ("));
-  Serial.print(curDeg);
-  Serial.print(F("°) -> Slot "));
-  Serial.print(slotIdx + 1);
-  Serial.print(F(" ("));
-  Serial.print(tgtDeg);
+  Serial.print(wheelPos.currentAngle, 1);
   Serial.print(F("°) | "));
   Serial.print(moveCw ? F("CW ") : F("CCW "));
-  Serial.print(diffDeg >= 0 ? F("+") : F("-"));
-  Serial.print(absDeg);
+  Serial.print(signedDeg, 1);
   Serial.print(F("° | "));
   Serial.print(durMs);
-  Serial.print(F(" ms ("));
-  Serial.print(startupMs);
-  Serial.print(F(" startup + "));
-  Serial.print(steadyMs);
-  Serial.print(F(" @ "));
-  Serial.print(msPerSlot);
-  Serial.println(F(" ms/45°) [Gate stayed CLOSED]"));
+  Serial.println(F(" ms [Gate stayed CLOSED]"));
 }
 
 void printAnglesTable() {
   Serial.println(F("\n--- 8-Slot Angle Calibration ---"));
   Serial.print(F("Current Position : Slot "));
-  Serial.print(currentSlotNumber());
+  Serial.print(wheelPos.currentSlot);
   Serial.print(F("/8 @ "));
-  Serial.print(state.slotCenterDeg[currentSlotIdx % NUM_SLOTS]);
-  Serial.println(F("°"));
+  Serial.print(wheelPos.currentAngle, 1);
+  Serial.print(F("° (Confidence="));
+  Serial.print(positionConfidenceString());
+  Serial.println(')');
   Serial.print(F("Slot Angles      : "));
   for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
     Serial.print('S');
     Serial.print(i + 1);
     Serial.print('=');
-    Serial.print(state.slotCenterDeg[i]);
+    Serial.print(state.slotCenterDeg[i], 1);
     Serial.print(F("° "));
   }
   Serial.println();
+  Serial.print(F("360° Pulses      : Stop="));
+  Serial.print(state.servoStopUs);
+  Serial.print(F("us, CW="));
+  Serial.print(state.servoCwUs);
+  Serial.print(F("us, CCW="));
+  Serial.print(state.servoCcwUs);
+  Serial.println(F("us"));
   Serial.print(F("360° Timing      : CW="));
   Serial.print(state.servoCwMsPerSlot);
   Serial.print(F(" ms/45°, CCW="));
@@ -1106,42 +1565,50 @@ void printAnglesTable() {
 
 // Manual teach operation for a continuous-rotation wheel. The motor itself
 // has no absolute angle feedback, so the user must physically align the
-// requested compartment with the drop opening before issuing TEACH/SETPOS.
+// requested compartment with the drop opening before issuing HOME/TEACH/SETPOS.
 void teachWheelPosition(uint8_t slotIdx) {
   if (slotIdx >= NUM_SLOTS) {
     Serial.println(F("[CMD] Usage: TEACH <1..8>"));
     return;
   }
-  if (isDispenserBusy()) {
+  if (isMechanicalActive()) {
     Serial.println(F("[WHEEL] Busy — wait for the active dispense cycle."));
     return;
   }
 
+  parkGateClosedOnBoot();
   currentSlotIdx = slotIdx;
   previousSlotIdx = slotIdx;
   targetSlotIdx = slotIdx;
   activeSlot = -1;
   state.lastSlotIdx = slotIdx;
+  state.previousSlotIdx = slotIdx;
+  state.activeTargetSlotIdx = slotIdx;
   state.moveInProgress = 0U;
-  state.positionConfidence = 1U; // manually taught, not sensor verified
+  state.gateInProgress = 0U;
+  state.positionConfidence = POSITION_MANUALLY_CONFIRMED;
+  snprintf(state.lastResult, sizeof(state.lastResult), "MANUALLY_CONFIRMED");
+  syncWheelPosFromState();
+  dispenseState = DispenseState::IDLE;
   saveState();
   forceCloudSync = true;
 
-  Serial.print(F("[WHEEL] Taught physical position as Slot "));
-  Serial.print(slotIdx + 1U);
-  Serial.print(F(" at saved angle "));
-  Serial.print(state.slotCenterDeg[slotIdx] % 360U);
-  Serial.println(F("°. Future moves use the shortest saved slot-angle path."));
+  Serial.print(F("[WHEEL] Confirmed physical position as Slot "));
+  Serial.print(wheelPos.currentSlot);
+  Serial.print(F(" at "));
+  Serial.print(wheelPos.currentAngle, 1);
+  Serial.println(F("° (Confidence=MANUALLY_CONFIRMED)."));
 }
 
 void restoreStandardSlotAngles() {
-  if (isDispenserBusy()) {
+  if (isMechanicalActive()) {
     Serial.println(F("[WHEEL] Busy — wait for the active dispense cycle."));
     return;
   }
   for (uint8_t i = 0; i < NUM_SLOTS; ++i) {
-    state.slotCenterDeg[i] = static_cast<uint16_t>(i) * 45U;
+    state.slotCenterDeg[i] = static_cast<float>(i) * 45.0f;
   }
+  syncWheelPosFromState();
   saveState();
   forceCloudSync = true;
   Serial.println(F("[WHEEL] Restored standard slot angles: 0,45,90,135,180,225,270,315°."));
@@ -1152,7 +1619,10 @@ void restoreStandardSlotAngles() {
 // =============================================================================
 const char* dispensingStatusString() {
   if (!rtcHealthy) return "rtc_error";
-  if (isDispenserBusy() || jobCount > 0) return "dispensing";
+  if (dispenseState == DispenseState::POSITION_UNKNOWN_STATE) return "position_unknown";
+  if (dispenseState == DispenseState::OUTCOME_UNKNOWN) return "outcome_unknown";
+  if (dispenseState == DispenseState::FAULT) return "fault";
+  if (isMechanicalActive() || jobCount > 0) return "dispensing";
   return "idle";
 }
 
@@ -1194,8 +1664,15 @@ void pushPendingEvent(const PendingHistoryEvent& ev) {
 
 // Queues primary slotNumber (1..8). For qty > 1 or empty scheduled slot,
 // matches additional filled slots with the exact same medicine name.
-bool enqueueSlotDispense(uint8_t slotNumber, uint8_t qty, const char* source, bool allowEmptyPrimary) {
+bool enqueueSlotDispense(uint8_t slotNumber, uint8_t qty, const char* source, bool allowEmptyPrimary, const char* reqId = nullptr, bool isManualCmd = false) {
   if (slotNumber < 1 || slotNumber > NUM_SLOTS || qty == 0) return false;
+  if (dispenseState == DispenseState::POSITION_UNKNOWN_STATE ||
+      dispenseState == DispenseState::OUTCOME_UNKNOWN ||
+      dispenseState == DispenseState::FAULT) {
+    Serial.print(F("[SCHED] Rejected dispense while FSM in "));
+    Serial.println(fsmStateString());
+    return false;
+  }
   uint8_t primaryIdx = static_cast<uint8_t>(slotNumber - 1U);
   const char* targetName = state.slots[primaryIdx].name;
   uint8_t queued = 0;
@@ -1204,6 +1681,8 @@ bool enqueueSlotDispense(uint8_t slotNumber, uint8_t qty, const char* source, bo
     SlotJob j{};
     j.slotIdx = primaryIdx;
     snprintf(j.source, sizeof(j.source), "%s", source ? source : "manual_app");
+    snprintf(j.requestId, sizeof(j.requestId), "%s", reqId ? reqId : "");
+    j.isManualCmd = isManualCmd;
     pushSlotJob(j);
     ++queued;
   }
@@ -1218,6 +1697,8 @@ bool enqueueSlotDispense(uint8_t slotNumber, uint8_t qty, const char* source, bo
         SlotJob j{};
         j.slotIdx = i;
         snprintf(j.source, sizeof(j.source), "%s", source ? source : "rtc_alarm");
+        snprintf(j.requestId, sizeof(j.requestId), "%s", reqId ? reqId : "");
+        j.isManualCmd = false;
         pushSlotJob(j);
         ++queued;
       }
@@ -1269,20 +1750,6 @@ void handleSlotCompleted(uint8_t slotIdx) {
 }
 
 void updateScheduler() {
-  if (servoState == SERVO_DONE && activeSlot >= 0) {
-    uint8_t finishedSlot = static_cast<uint8_t>(activeSlot);
-    activeSlot = -1;
-    servoState = SERVO_IDLE;
-    handleSlotCompleted(finishedSlot);
-  }
-
-  if (!isDispenserBusy() && jobCount > 0) {
-    activeJob = popSlotJob();
-    if (startDispenseSlot(activeJob.slotIdx)) {
-      forceCloudSync = true;
-    }
-  }
-
   if (!rtcHealthy || !rtcTimeAuthoritative) return;
   DateTime nowDt = currentRtcNow();
 
@@ -1323,7 +1790,9 @@ void updateScheduler() {
           Serial.println(todayBuf);
           continue;
         }
-        enqueueSlotDispense(a.slotNumber, a.quantity, "rtc_alarm", false);
+        char rtcReqId[32];
+        snprintf(rtcReqId, sizeof(rtcReqId), "rtc_%lu_%u", static_cast<unsigned long>(rtcUnixTime), static_cast<unsigned>(a.slotNumber));
+        enqueueSlotDispense(a.slotNumber, a.quantity, "rtc_alarm", false, rtcReqId, false);
         break;
       }
     }
@@ -1506,15 +1975,23 @@ bool sendTelemetryHeartbeat() {
                    "{\"online\":true,\"lastSeenMs\":{\".sv\":\"timestamp\"},"
                    "\"rtcTime\":\"%s\",\"rtcValid\":%s,\"dispensingState\":\"%s\","
                    "\"slotFilledMask\":%u,\"currentSlot\":%u,\"previousSlot\":%u,\"targetSlot\":%u,\"wheelAngleDeg\":%u,"
+                   "\"positionConfidence\":\"%s\",\"movementInProgress\":%s,\"fsmState\":\"%s\","
+                   "\"gateState\":\"%s\",\"busy\":%s,\"lastResult\":\"%s\",\"pillDeliveryVerified\":false,"
                    "\"totalSlots\":%u,\"syncedAlarmCount\":%u,"
                    "\"syncedRevision\":%lu,\"slotsRevision\":%lu,"
                    "\"wifiRssi\":%d,\"localIp\":\"%s\",\"pendingOfflineEvents\":%u}",
                    rtcBuf, (rtcHealthy && rtcTimeAuthoritative) ? "true" : "false", dispensingStatusString(),
                    static_cast<unsigned>(state.slotFilledMask),
                    static_cast<unsigned>(currentSlotNumber()),
-                   static_cast<unsigned>(previousSlotIdx + 1U),
-                   static_cast<unsigned>(targetSlotIdx + 1U),
-                   static_cast<unsigned>(state.slotCenterDeg[(currentSlotNumber() - 1U) % NUM_SLOTS] % 360U),
+                   static_cast<unsigned>(wheelPos.previousSlot),
+                   static_cast<unsigned>(wheelPos.targetSlot > 0U ? wheelPos.targetSlot : currentSlotNumber()),
+                   static_cast<unsigned>(lroundf(wheelPos.currentAngle)) % 360U,
+                   positionConfidenceString(),
+                   wheelPos.movementInProgress ? "true" : "false",
+                   fsmStateString(),
+                   gateCommandedOpen ? "COMMANDED_OPEN" : "COMMANDED_CLOSED",
+                   isDispenserBusy() ? "true" : "false",
+                   state.lastResult,
                    static_cast<unsigned>(NUM_SLOTS),
                    static_cast<unsigned>(state.alarmCount),
                    static_cast<unsigned long>(state.syncedRevision),
@@ -1683,12 +2160,18 @@ void pullManualCommand() {
     snprintf(lastManualCmdId, sizeof(lastManualCmdId), "%s", reqId);
     snprintf(state.lastCmdReqId, sizeof(state.lastCmdReqId), "%s", reqId);
     saveState();
-    bool ok = enqueueSlotDispense(slotNum, qty, "manual_app", true);
-    if (ok && !isDispenserBusy() && jobCount > 0) {
-      activeJob = popSlotJob();
-      startDispenseSlot(activeJob.slotIdx);
+    // Never start the motor and immediately run a blocking HTTPS PATCH here:
+    // enqueue the job for updateDispenseFSM() and queue the ACK for the next
+    // safe network window.
+    bool ok = enqueueSlotDispense(slotNum, qty, "manual_app", true, reqId, true);
+    if (!ok) {
+      snprintf(pendingManualAckStatus, sizeof(pendingManualAckStatus), "%s",
+               (dispenseState == DispenseState::POSITION_UNKNOWN_STATE) ? "position_unknown" : "failed");
+      hasPendingManualAck = true;
+    } else {
+      snprintf(pendingManualAckStatus, sizeof(pendingManualAckStatus), "accepted");
+      hasPendingManualAck = true;
     }
-    markManualCommandStatus(ok ? "completed" : "failed");
   }
 }
 
@@ -1912,13 +2395,24 @@ void tryAutoPairFromCloud() {
 void startLocalHttpServer() {
   if (localServerStarted) return;
   localServer.on("/status", HTTP_GET, []() {
-    char stBuf[160];
+    char stBuf[320];
     snprintf(stBuf, sizeof(stBuf),
-             "{\"ok\":true,\"currentSlot\":%u,\"wheelAngleDeg\":%u,\"dispensingState\":\"%s\",\"slotFilledMask\":%u}",
+             "{\"ok\":true,\"currentSlot\":%u,\"previousSlot\":%u,\"targetSlot\":%u,"
+             "\"wheelAngleDeg\":%u,\"dispensingState\":\"%s\",\"slotFilledMask\":%u,"
+             "\"positionConfidence\":\"%s\",\"movementInProgress\":%s,\"fsmState\":\"%s\","
+             "\"gateState\":\"%s\",\"busy\":%s,\"lastResult\":\"%s\"}",
              static_cast<unsigned>(currentSlotNumber()),
-             static_cast<unsigned>(state.slotCenterDeg[(currentSlotNumber() - 1U) % NUM_SLOTS] % 360U),
+             static_cast<unsigned>(wheelPos.previousSlot),
+             static_cast<unsigned>(wheelPos.targetSlot > 0U ? wheelPos.targetSlot : currentSlotNumber()),
+             static_cast<unsigned>(lroundf(wheelPos.currentAngle)) % 360U,
              dispensingStatusString(),
-             static_cast<unsigned>(state.slotFilledMask));
+             static_cast<unsigned>(state.slotFilledMask),
+             positionConfidenceString(),
+             wheelPos.movementInProgress ? "true" : "false",
+             fsmStateString(),
+             gateCommandedOpen ? "COMMANDED_OPEN" : "COMMANDED_CLOSED",
+             isDispenserBusy() ? "true" : "false",
+             state.lastResult);
     localServer.send(200, "application/json", stBuf);
   });
   localServer.on("/drop", HTTP_GET, []() {
@@ -1938,15 +2432,18 @@ void startLocalHttpServer() {
       localServer.send(200, "application/json", "{\"ok\":true,\"dup\":true}");
       return;
     }
+    if (isDispenserBusy() && jobCount >= MAX_SLOT_JOBS) {
+      localServer.send(409, "application/json", "{\"ok\":false,\"err\":\"busy\"}");
+      return;
+    }
     if (reqId.length() > 0) {
       snprintf(lastManualCmdId, sizeof(lastManualCmdId), "%s", reqId.c_str());
+      snprintf(state.lastCmdReqId, sizeof(state.lastCmdReqId), "%s", reqId.c_str());
     }
-    bool ok = enqueueSlotDispense(static_cast<uint8_t>(slotNum), static_cast<uint8_t>(qty), "manual_app", true);
-    if (ok && !isDispenserBusy() && jobCount > 0) {
-      activeJob = popSlotJob();
-      startDispenseSlot(activeJob.slotIdx);
-    }
-    localServer.send(ok ? 200 : 409, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    // Enqueue only — never block inside the HTTP callback or start the motor
+    // before returning the HTTP response.
+    bool ok = enqueueSlotDispense(static_cast<uint8_t>(slotNum), static_cast<uint8_t>(qty), "manual_app", true, reqId.c_str(), false);
+    localServer.send(ok ? 200 : 409, "application/json", ok ? "{\"ok\":true,\"status\":\"accepted\"}" : "{\"ok\":false,\"err\":\"rejected\"}");
   });
   localServer.begin();
   localServerStarted = true;
@@ -1988,9 +2485,16 @@ void updateCloudTelemetry() {
     }
     return;
   }
-  if (isDispenserBusy()) return;
+  if (!mechanicalNetworkWindowAvailable()) return;
 
   unsigned long nowMs = millis();
+
+  // 0. Flush any pending manualCommand status ACK in a safe network window
+  if (!apiKeyRevoked && hasPendingManualAck) {
+    hasPendingManualAck = false;
+    markManualCommandStatus(pendingManualAckStatus);
+    if (!mechanicalNetworkWindowAvailable()) return;
+  }
 
   // 1. Flush pending drop history events first so App updates instantly
   if (!apiKeyRevoked && eventCount > 0) {
@@ -2074,8 +2578,9 @@ void printHelp() {
   Serial.println(F("  IRPOL LOW | IRPOL HIGH      Set IR trigger polarity (LOW or HIGH)"));
   Serial.println(F("  IRTEST                      Read live D6 IR sensor state"));
 #endif
-  Serial.println(F("  HOME                        Set current wheel position as Slot 1"));
-  Serial.println(F("  SETPOS <1..8>               Sync saved position to current physical Slot (1..8)"));
+  Serial.println(F("  HOME                        Set current wheel position as Slot 1 (0°)"));
+  Serial.println(F("  SETPOS <1..8>               Confirm physical Slot (1..8) alignment"));
+  Serial.println(F("  CLEARFAULT                  Clear FAULT/OUTCOME_UNKNOWN after inspection"));
   Serial.println(F("  DIR                         Flip CW/CCW direction of 360° wheel"));
   Serial.println(F("  SYNC                        Force immediate Firebase App sync now"));
   Serial.println(F("  RESET                       Clear today's alarm trigger flags"));
@@ -2128,11 +2633,38 @@ void printStatus() {
   Serial.print(F("  |  API Key: "));
   Serial.println(activeApiKey());
 
-  Serial.print(F("Slot/Tune : Slot "));
-  Serial.print(currentSlotNumber());
-  Serial.print(F("/8  ("));
-  Serial.print(state.servoMsPerSlot);
-  Serial.println(F(" ms/slot)"));
+  Serial.print(F("Slot/Angle: Slot "));
+  Serial.print(wheelPos.currentSlot);
+  Serial.print(F("/8 @ "));
+  Serial.print(wheelPos.currentAngle, 1);
+  Serial.print(F("° (Prev=S"));
+  Serial.print(wheelPos.previousSlot);
+  Serial.print(F(", Target=S"));
+  Serial.print(wheelPos.targetSlot > 0U ? wheelPos.targetSlot : wheelPos.currentSlot);
+  Serial.print(F(", Conf="));
+  Serial.print(positionConfidenceString());
+  Serial.println(')');
+  Serial.print(F("FSM/Gate  : "));
+  Serial.print(fsmStateString());
+  Serial.print(F(" | MoveInProg="));
+  Serial.print(wheelPos.movementInProgress ? F("YES") : F("NO"));
+  Serial.print(F(" | Gate="));
+  Serial.print(gateCommandedOpen ? F("COMMANDED_OPEN") : F("COMMANDED_CLOSED"));
+  Serial.print(F(" | LastResult="));
+  Serial.println(state.lastResult);
+  Serial.print(F("Calib     : CW="));
+  Serial.print(state.servoCwMsPerSlot);
+  Serial.print(F("ms CCW="));
+  Serial.print(state.servoCcwMsPerSlot);
+  Serial.print(F("ms Stop="));
+  Serial.print(state.servoStopUs);
+  Serial.print(F("us CW="));
+  Serial.print(state.servoCwUs);
+  Serial.print(F("us CCW="));
+  Serial.print(state.servoCcwUs);
+  Serial.print(F("us Startup="));
+  Serial.print(state.rotorStartupMs);
+  Serial.println(F("ms"));
   Serial.print(F("Mask/Alms : 0x"));
   Serial.print(state.slotFilledMask, HEX);
   Serial.print(F("  |  Loaded="));
@@ -2247,6 +2779,22 @@ void processSerialCommand(char* cmd) {
     } else {
       Serial.println(F("[CMD] Usage: SETPOS <1..8>"));
     }
+  } else if (strcasecmp(cmd, "CLEARFAULT") == 0) {
+    if (isMechanicalActive()) {
+      Serial.println(F("[CMD] Busy — wait for active cycle."));
+    } else if (wheelPos.confidence == POSITION_UNKNOWN) {
+      Serial.println(F("[SAFETY] Position is UNKNOWN — run HOME or SETPOS <1..8> to reconcile."));
+    } else {
+      parkWheelStoppedSafe();
+      parkGateClosedOnBoot();
+      state.moveInProgress = 0U;
+      state.gateInProgress = 0U;
+      snprintf(state.lastResult, sizeof(state.lastResult), "FAULT_CLEARED");
+      saveState();
+      dispenseState = DispenseState::IDLE;
+      forceCloudSync = true;
+      Serial.println(F("[SAFETY] Fault cleared — FSM returned to IDLE."));
+    }
   } else if (strcasecmp(cmd, "DIR") == 0) {
     rotorInvertDir = !rotorInvertDir;
     state.rotorInvertDir = rotorInvertDir ? 1U : 0U;
@@ -2290,15 +2838,18 @@ void processSerialCommand(char* cmd) {
     int slot = 0, qty = 1;
     if (sscanf(cmd + 5, "%d %d", &slot, &qty) >= 1 &&
         slot >= 1 && slot <= NUM_SLOTS && qty >= 1 && qty <= NUM_SLOTS) {
-      enqueueSlotDispense(static_cast<uint8_t>(slot), static_cast<uint8_t>(qty), "manual_app", true);
+      char serReq[32];
+      snprintf(serReq, sizeof(serReq), "ser_drop_%lu", millis());
+      enqueueSlotDispense(static_cast<uint8_t>(slot), static_cast<uint8_t>(qty), "serial_cmd", true, serReq, false);
     } else {
       Serial.println(F("[CMD] Usage: DROP <1..8> [1..8]"));
     }
   } else if (strncasecmp(cmd, "SLOT", 4) == 0 && (cmd[4] == ' ' || cmd[4] == '\t')) {
     int s = atoi(cmd + 5);
     if (s >= 1 && s <= NUM_SLOTS) {
-      SlotJob j{static_cast<uint8_t>(s - 1), "manual_app"};
-      pushSlotJob(j);
+      char serReq[32];
+      snprintf(serReq, sizeof(serReq), "ser_slot_%lu", millis());
+      enqueueSlotDispense(static_cast<uint8_t>(s), 1U, "serial_cmd", true, serReq, false);
     } else {
       Serial.println(F("[CMD] Usage: SLOT <1..8>"));
     }
@@ -2421,18 +2972,22 @@ void processSerialCommand(char* cmd) {
       Serial.println(F("[CMD] Usage: STARTUP <0..150>"));
     }
   } else if (strncasecmp(cmd, "SLOTDEG", 7) == 0 && (cmd[7] == ' ' || cmd[7] == '\t')) {
-    int slot = 0, deg = -1;
-    if (sscanf(cmd + 8, "%d %d", &slot, &deg) == 2 &&
-        slot >= 1 && slot <= NUM_SLOTS && deg >= 0 && deg <= 359) {
-      state.slotCenterDeg[slot - 1] = static_cast<uint16_t>(deg);
+    int slot = 0;
+    float deg = -1.0f;
+    if (sscanf(cmd + 8, "%d %f", &slot, &deg) == 2 &&
+        slot >= 1 && slot <= NUM_SLOTS && deg >= 0.0f && deg < 360.0f) {
+      state.slotCenterDeg[slot - 1] = normalizeAngle(deg);
+      if (static_cast<uint8_t>(slot - 1) == currentSlotIdx) {
+        wheelPos.currentAngle = state.slotCenterDeg[slot - 1];
+      }
       saveState();
       Serial.print(F("[EEPROM] Slot "));
       Serial.print(slot);
       Serial.print(F(" center angle = "));
-      Serial.print(deg);
+      Serial.print(state.slotCenterDeg[slot - 1], 1);
       Serial.println(F("°"));
     } else {
-      Serial.println(F("[CMD] Usage: SLOTDEG <1..8> <0..359>"));
+      Serial.println(F("[CMD] Usage: SLOTDEG <1..8> <0..359.9>"));
     }
   } else if (strncasecmp(cmd, "GATEANGLES", 10) == 0 && (cmd[10] == ' ' || cmd[10] == '\t')) {
     int closedA = -1, openA = -1;
@@ -2538,6 +3093,7 @@ void setup() {
   Serial.println(F("[BOOT] 3/4 Loading EEPROM 8-Slot State..."));
   Serial.flush();
   loadState();
+  parkWheelStoppedSafe();
   parkGateClosedOnBoot();
   yield();
 
@@ -2553,14 +3109,19 @@ void setup() {
 }
 
 void loop() {
+  updateDispenseFSM();
   serviceLanHttp();
   updateStatusLed();
   pollSerial();
   updateRtc();
-  updateServos();
+  updateDispenseFSM();
   updateScheduler();
-  updateCloudTelemetry();
+  updateDispenseFSM();
+  if (mechanicalNetworkWindowAvailable()) {
+    updateCloudTelemetry();
+  }
   serviceLanHttp();
   updateSerialHeartbeat();
+  updateDispenseFSM();
   yield();
 }
